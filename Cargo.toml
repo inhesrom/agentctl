@@ -1,0 +1,39 @@
+[package]
+name = "agentctl"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Store several logins for Claude Code, Codex and pi, and switch between them"
+license = "MIT"
+repository = "https://github.com/inhesrom/agentctl"
+readme = "README.md"
+keywords = ["claude", "codex", "cli", "accounts", "auth"]
+categories = ["command-line-utilities"]
+
+[dependencies]
+anyhow = "1.0.105"
+base64 = "0.23.1"
+clap = { version = "4.6.10", features = ["derive", "env"] }
+ctrlc = "3.5.3"
+dirs = "7.0.0"
+self-replace = "1.5.1"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = { version = "1.0.154", features = ["preserve_order"] }
+sha2 = "0.11.2"
+ureq = { version = "3.5.2", default-features = false, features = ["rustls"] }
+
+[target."cfg(not(windows))".dependencies]
+flate2 = "1.1.11"
+tar = "0.4.46"
+
+[target."cfg(windows)".dependencies]
+zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
+
+[dev-dependencies]
+tempfile = "3.27.0"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true

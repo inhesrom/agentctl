@@ -1,0 +1,210 @@
+mod anthropic;
+mod exec;
+mod fsutil;
+mod jwt;
+mod keychain;
+mod ops;
+mod paths;
+mod store;
+mod tools;
+mod update;
+
+use anyhow::Result;
+use clap::{Parser, Subcommand};
+use std::ffi::OsString;
+use tools::Tool;
+
+/// Store several logins for Claude Code, Codex and pi, and switch between them.
+#[derive(Parser)]
+#[command(name = "agentctl", version, about, long_about = None)]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Manage Claude Code logins
+    Claude {
+        #[command(subcommand)]
+        cmd: ToolCmd,
+    },
+    /// Manage Codex CLI logins
+    Codex {
+        #[command(subcommand)]
+        cmd: ToolCmd,
+    },
+    /// Manage pi logins (one account = one provider entry, e.g. anthropic or openai-codex)
+    Pi {
+        #[command(subcommand)]
+        cmd: ToolCmd,
+    },
+    /// Show the active login of every tool
+    Status,
+    /// List saved accounts of every tool
+    #[command(visible_alias = "ls")]
+    List,
+    /// Update agentctl to the latest GitHub release
+    Update {
+        /// Only report whether an update is available
+        #[arg(long)]
+        check: bool,
+        /// Reinstall even if already up to date
+        #[arg(long)]
+        force: bool,
+    },
+    /// Test harness used by the integration tests
+    #[command(name = "__probe", hide = true)]
+    Probe {
+        tool: String,
+        #[arg(long)]
+        provider: Option<String>,
+        /// Append this suffix to the refresh token (simulates a token refresh)
+        #[arg(long, allow_hyphen_values = true)]
+        rotate: Option<String>,
+        /// Also rotate this other pi provider entry
+        #[arg(long)]
+        rotate_other: Option<String>,
+        #[arg(long, default_value_t = 0)]
+        exit: i32,
+    },
+}
+
+#[derive(Subcommand)]
+enum ToolCmd {
+    /// Save the currently logged-in account under a name
+    Save {
+        name: String,
+        /// pi provider entry to save (needed when pi is logged in to several)
+        #[arg(long, short)]
+        provider: Option<String>,
+        /// Overwrite an existing account with the same name
+        #[arg(long)]
+        force: bool,
+    },
+    /// List saved accounts (* marks the active one)
+    #[command(visible_alias = "ls")]
+    List {
+        /// pi only: show one provider
+        #[arg(long, short)]
+        provider: Option<String>,
+    },
+    /// Make a saved account the active login
+    #[command(visible_alias = "use")]
+    Switch {
+        /// Account id or name
+        target: String,
+        #[arg(long, short)]
+        provider: Option<String>,
+    },
+    /// Show the active login
+    Status,
+    /// Delete a saved account (the live login is not changed)
+    #[command(visible_alias = "rm")]
+    Remove {
+        target: String,
+        /// Do not ask for confirmation
+        #[arg(long, short)]
+        yes: bool,
+    },
+    /// Rename a saved account
+    #[command(visible_alias = "mv")]
+    Rename { from: String, to: String },
+    /// Run the tool once under a saved account without changing the active login
+    Exec {
+        /// Account id or name
+        target: String,
+        #[arg(long, short)]
+        provider: Option<String>,
+        /// Arguments passed to the tool (use -- before flags)
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<OsString>,
+    },
+}
+
+fn run_tool(tool: Tool, cmd: ToolCmd) -> Result<i32> {
+    match cmd {
+        ToolCmd::Save {
+            name,
+            provider,
+            force,
+        } => ops::save(tool, &name, provider, force)?,
+        ToolCmd::List { provider } => ops::list(Some(tool), provider)?,
+        ToolCmd::Switch { target, provider } => ops::switch(tool, &target, provider)?,
+        ToolCmd::Status => ops::status(Some(tool))?,
+        ToolCmd::Remove { target, yes } => ops::remove(tool, &target, yes)?,
+        ToolCmd::Rename { from, to } => ops::rename(tool, &from, &to)?,
+        ToolCmd::Exec {
+            target,
+            provider,
+            args,
+        } => return exec::exec(tool, &target, provider, args),
+    }
+    Ok(0)
+}
+
+fn probe(
+    tool: &str,
+    provider: Option<String>,
+    rotate: Option<String>,
+    other: Option<String>,
+) -> Result<()> {
+    let tool = match tool {
+        "claude" => Tool::Claude,
+        "codex" => Tool::Codex,
+        "pi" => Tool::Pi,
+        t => anyhow::bail!("unknown tool {t}"),
+    };
+    let homes = tools::Homes::native()?;
+    println!("home={}", homes.home_of(tool).display());
+    let slot = tools::Slot::new(tool, provider);
+    let live = tools::read_live(&homes, &slot)?;
+    println!(
+        "credential={}",
+        live.as_ref()
+            .map(tools::fingerprint)
+            .unwrap_or_else(|| "none".into())
+    );
+    if let (Some(suffix), Some(v)) = (rotate, live) {
+        let rotated = tools::rotate_refresh(tool, &v, &suffix);
+        tools::write_live(&homes, &slot, &rotated, &mut tools::no_backup)?;
+        if let Some(p) = other {
+            let os = tools::Slot::new(tool, Some(p));
+            if let Some(ov) = tools::read_live(&homes, &os)? {
+                tools::write_live(
+                    &homes,
+                    &os,
+                    &tools::rotate_refresh(tool, &ov, &suffix),
+                    &mut tools::no_backup,
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn main() {
+    let cli = Cli::parse();
+    let result = match cli.cmd {
+        Cmd::Claude { cmd } => run_tool(Tool::Claude, cmd),
+        Cmd::Codex { cmd } => run_tool(Tool::Codex, cmd),
+        Cmd::Pi { cmd } => run_tool(Tool::Pi, cmd),
+        Cmd::Status => ops::status(None).map(|_| 0),
+        Cmd::List => ops::list(None, None).map(|_| 0),
+        Cmd::Update { check, force } => update::update(check, force).map(|_| 0),
+        Cmd::Probe {
+            tool,
+            provider,
+            rotate,
+            rotate_other,
+            exit,
+        } => probe(&tool, provider, rotate, rotate_other).map(|_| exit),
+    };
+    match result {
+        Ok(code) => std::process::exit(code),
+        Err(e) => {
+            eprintln!("agentctl: error: {e:#}");
+            std::process::exit(1);
+        }
+    }
+}

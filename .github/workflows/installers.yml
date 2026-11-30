@@ -1,0 +1,52 @@
+name: Installers
+
+# Exercise the published installers and self-update against the latest release.
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+  schedule:
+    - cron: '0 6 * * 1'
+
+jobs:
+  unix:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - name: install.sh
+        run: sh install.sh
+      - name: run
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          ~/.local/bin/agentctl --version
+          ~/.local/bin/agentctl update --check
+          AGENTCTL_HOME=$(mktemp -d) ~/.local/bin/agentctl status
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: install.ps1
+        shell: pwsh
+        run: ./install.ps1
+      - name: run
+        shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          $exe = Join-Path $env:LOCALAPPDATA 'agentctl\bin\agentctl.exe'
+          & $exe --version
+          if ($LASTEXITCODE) { exit 1 }
+          & $exe update --check
+          if ($LASTEXITCODE) { exit 1 }
+          $env:AGENTCTL_HOME = Join-Path $env:RUNNER_TEMP 'agentctl-store'
+          & $exe status
+          if ($LASTEXITCODE) { exit 1 }
+          & $exe update --force
+          if ($LASTEXITCODE) { exit 1 }
+          & $exe --version

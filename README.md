@@ -1,0 +1,203 @@
+# agentctl
+
+Keep several logins for **Claude Code**, **Codex CLI** and **pi** on one machine. You can
+switch the active login with one command, or run a single session under another login and
+leave your default untouched.
+
+```console
+$ agentctl claude list
+claude:
+     ID  NAME      EMAIL              PLAN     ORG
+  *  1   work      me@company.com     max 20x  Company
+     2   personal  me@gmail.com       pro      -
+
+$ agentctl claude switch personal
+Switched claude to 'personal' (id 2, me@gmail.com, pro)
+
+$ agentctl codex exec side-project -- --model gpt-5   # one session, default login unchanged
+```
+
+agentctl is a single static Rust binary, starts in milliseconds and makes no network calls
+in normal use.
+
+## Install
+
+Linux / macOS:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/inhesrom/agentctl/main/install.sh | sh
+```
+
+Windows (PowerShell):
+
+```powershell
+irm https://raw.githubusercontent.com/inhesrom/agentctl/main/install.ps1 | iex
+```
+
+Both installers do the same things:
+- Pick the right build for your OS and CPU (Linux x86_64/aarch64, macOS Intel/Apple Silicon, Windows x64).
+- Verify it against the release's `SHA256SUMS`.
+- Install it to `~/.local/bin` (Unix) or `%LOCALAPPDATA%\agentctl\bin` (Windows; this directory is added to your user `PATH`).
+
+Two environment variables control the installer:
+- `AGENTCTL_VERSION=v0.1.0` pins a release.
+- `AGENTCTL_INSTALL_DIR=...` changes the install location.
+
+To update later, run:
+
+```sh
+agentctl update          # download, verify and replace the binary
+agentctl update --check  # only report whether a newer release exists
+```
+
+To build from source instead: `cargo install --git https://github.com/inhesrom/agentctl`
+
+## Quick start
+
+agentctl never logs in for you. You log in with each tool as usual, then save the login:
+
+```sh
+claude            # /login with your work account
+agentctl claude save work
+
+claude            # /login with your personal account
+agentctl claude save personal
+
+agentctl claude list               # * marks the active login
+agentctl claude switch work        # or by id: agentctl claude switch 1
+agentctl status                    # active login of every tool
+```
+
+Codex works the same way (`codex login`, then `agentctl codex save <name>`).
+
+## Commands
+
+`<tool>` is `claude`, `codex` or `pi`. `<account>` is the account's id or its name.
+
+| Command | What it does |
+|---|---|
+| `agentctl <tool> save <name> [--force]` | Save the current login under a name. Saving the same account again updates the saved copy instead of creating a duplicate. |
+| `agentctl <tool> list` (`ls`) | List saved accounts with email, plan and org. `*` marks the active one. |
+| `agentctl <tool> switch <account>` (`use`) | Make a saved account the active login. |
+| `agentctl <tool> status` | Show the active login. |
+| `agentctl <tool> exec <account> [-- args…]` | Run the tool once under a saved account, without changing the active login. |
+| `agentctl <tool> rename <account> <new-name>` (`mv`) | Rename a saved account. |
+| `agentctl <tool> remove <account> [--yes]` (`rm`) | Delete a saved account. The live login is not touched. |
+| `agentctl status` / `agentctl list` | Every tool at once. |
+| `agentctl update [--check]` | Update agentctl itself. |
+
+### pi
+
+pi keeps every provider's credentials in one file, `~/.pi/agent/auth.json`. In agentctl, a
+pi account is one provider entry in that file (for example `anthropic` or `openai-codex`).
+Switching replaces only that entry; your other providers are not touched.
+
+```sh
+pi                                                  # /login → Anthropic (account A)
+agentctl pi save claude-a --provider anthropic
+pi                                                  # /login → Anthropic (account B)
+agentctl pi save claude-b --provider anthropic
+agentctl pi save gpt-work --provider openai-codex
+agentctl pi list --provider anthropic
+agentctl pi switch claude-a                         # only the anthropic entry changes
+```
+
+`--provider` is only needed when `save` would be ambiguous, i.e. pi is logged in to more
+than one provider.
+
+### exec: one session on another account
+
+`agentctl claude exec personal` starts `claude` with `CLAUDE_CONFIG_DIR` pointing at a
+per-account profile home. Codex uses `CODEX_HOME` and pi uses `PI_CODING_AGENT_DIR` the same
+way.
+
+- **Profile location:** `~/.config/agentctl/profiles/<id>/`.
+- **What's in the profile:**
+  - Your default settings, `CLAUDE.md`/`AGENTS.md`, skills, agents, plugins and session history are linked in. On Windows without symlink rights, directories become junctions and files become copies.
+  - The account's own credential is stored there.
+- **Your default login is not touched.** You can run sessions for different accounts at the same time.
+- **After the session exits:** any token the tool refreshed during the session is saved back to the account.
+- **Shared pi providers:** if a pi session refreshed one of your other providers, that token is carried back into your default `auth.json`, but only if the default entry hasn't changed in the meantime.
+- **Already-active account:** if the account is already the active login, `exec` just runs the tool normally.
+
+Pass flags to the tool after `--`, e.g. `agentctl claude exec work -- --resume`.
+
+## How it works
+
+| Tool | Live credential | Identity / metadata |
+|---|---|---|
+| Claude Code | `claudeAiOauth` in `~/.claude/.credentials.json` (Linux/Windows) or the macOS Keychain item `Claude Code-credentials`. Other keys, such as MCP OAuth tokens, are preserved. | `oauthAccount` in `~/.claude.json`. It is swapped together with the token; every other key in that file is preserved. |
+| Codex | `~/.codex/auth.json` (`$CODEX_HOME`) | `id_token` claims (email, ChatGPT plan, account id) |
+| pi | one provider entry in `~/.pi/agent/auth.json` (`$PI_CODING_AGENT_DIR`) | JWT claims for OpenAI. pi's Anthropic tokens are opaque, so agentctl looks them up once via Anthropic's OAuth profile endpoint and caches the result. |
+
+`CLAUDE_CONFIG_DIR`, `CODEX_HOME` and `PI_CODING_AGENT_DIR` are honored everywhere.
+
+**Token refreshes are never lost.** Claude, Codex and pi refresh and rotate their OAuth tokens
+on their own, so a saved copy can go stale. Before every `save`, `switch` and `exec`,
+agentctl checks the live login. If it belongs to a saved account, the current token is
+written back to that account first.
+
+**Unsaved logins are kept.** If you `switch` away from a login that isn't saved, a copy of it
+goes to `backups/` before it is replaced.
+
+## Storage and security
+
+Everything lives in `~/.config/agentctl/` (`$XDG_CONFIG_HOME` is honored), or
+`%APPDATA%\agentctl` on Windows. Set `AGENTCTL_HOME` to move it.
+
+```
+state.json          account names, emails, plans; no secrets
+secrets/<id>.json   saved credentials
+backups/<tool>/     native files as they were before agentctl first overwrote them
+profiles/<id>/      exec homes
+```
+
+- **Plaintext on disk.** Saved credentials are plaintext OAuth tokens, protected only by file
+  permissions: files are `0600` and directories `0700`. This is the same protection Claude
+  Code, Codex and pi give their own credential files on Linux. Treat `~/.config/agentctl`
+  like `~/.ssh`. Don't sync it to cloud storage or commit it.
+- **Safe writes.** All writes are atomic (temp file + rename) and preserve unknown fields.
+  Symlinked dotfiles are followed, not replaced.
+- **No secrets in output or argv.** agentctl never prints tokens. On macOS the Keychain
+  secret is passed to `security` over stdin, not argv.
+- **Network use:**
+  - `agentctl update` talks to GitHub.
+  - Identifying an opaque Anthropic token calls `api.anthropic.com/api/oauth/profile` with
+    that token.
+  - Set `AGENTCTL_OFFLINE=1` to disable the latter.
+  - agentctl never refreshes or revokes tokens.
+- **Restart after a switch.** Running sessions keep the login they started with. Codex's
+  app-server daemon caches credentials too, so restart it after a switch.
+- **Codex keyring store.** If Codex is configured with `cli_auth_credentials_store = "keyring"`,
+  agentctl can't see its login. Use the default file store.
+
+## Environment variables
+
+| Variable | Purpose |
+|---|---|
+| `AGENTCTL_HOME` | Store location |
+| `AGENTCTL_OFFLINE=1` | No network lookups for account identity |
+| `AGENTCTL_CLAUDE_STORE=file` | On macOS, use `.credentials.json` instead of the Keychain |
+| `AGENTCTL_CLAUDE_BIN`, `AGENTCTL_CODEX_BIN`, `AGENTCTL_PI_BIN` | Executable that `exec` runs |
+| `GITHUB_TOKEN` | Optional, for `agentctl update` rate limits |
+
+## Development
+
+```sh
+cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test
+```
+
+The tests use fake tokens and fixture homes (through the env overrides above) and never touch
+real logins. On macOS, `AGENTCTL_TEST_KEYCHAIN=1` also runs the real Keychain round-trip
+tests; CI does this with a throwaway keychain.
+
+To release, bump `version` in `Cargo.toml`, then tag `vX.Y.Z` and push the tag. The
+`Release` workflow then:
+- builds all five targets,
+- uploads the archives and `SHA256SUMS`,
+- triggers the `Installers` workflow, which runs both installers and `agentctl update`
+  against the new release.
+
+## License
+
+MIT
