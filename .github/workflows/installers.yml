@@ -2,14 +2,17 @@ name: Installers
 
 # Exercise the published installers and self-update against the latest release.
 on:
-  release:
-    types: [published]
+  # Releases created with GITHUB_TOKEN do not emit `release` events, so follow the Release workflow.
+  workflow_run:
+    workflows: [Release]
+    types: [completed]
   workflow_dispatch:
   schedule:
     - cron: '0 6 * * 1'
 
 jobs:
   unix:
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -28,6 +31,7 @@ jobs:
           AGENTCTL_HOME=$(mktemp -d) ~/.local/bin/agentctl status
 
   windows:
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
