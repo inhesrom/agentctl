@@ -88,7 +88,9 @@ fn extract(archive: &[u8], asset: &str) -> Result<Vec<u8>> {
         for entry in tar.entries()? {
             let mut entry = entry?;
             let path = entry.path()?.into_owned();
-            if path.file_name().is_some_and(|n| n == BIN) && entry.header().entry_type().is_file() {
+            if path.file_name().and_then(|n| n.to_str()) == Some(BIN)
+                && entry.header().entry_type().is_file()
+            {
                 let mut out = vec![];
                 entry.read_to_end(&mut out)?;
                 return Ok(out);
@@ -105,7 +107,7 @@ fn extract(archive: &[u8], asset: &str) -> Result<Vec<u8>> {
             let mut f = zip.by_index(i)?;
             let is_bin = std::path::Path::new(f.name())
                 .file_name()
-                .is_some_and(|n| n == BIN);
+                .is_some_and(|n| n.to_str() == Some(BIN));
             if is_bin && f.is_file() {
                 let mut out = vec![];
                 f.read_to_end(&mut out)?;
