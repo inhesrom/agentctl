@@ -171,7 +171,6 @@ impl Mark {
 }
 
 enum Line {
-    Heading(usize, String, Style),
     Item(Item),
     Note(usize, String),
     Blank,
@@ -207,7 +206,6 @@ fn print_lines(lines: &[Line]) {
     for line in lines {
         let text = match line {
             Line::Blank => String::new(),
-            Line::Heading(indent, t, s) => format!("{:indent$}{}", "", paint(*s, t)),
             Line::Note(indent, t) => format!("{:indent$}{}", "", paint(dim(), t)),
             Line::Item(i) => {
                 let mut s = String::new();
@@ -249,6 +247,13 @@ fn print_lines(lines: &[Line]) {
             }
         };
         let _ = writeln!(out, "{}", text.trim_end());
+    }
+}
+
+fn slot_label(slot: &Slot) -> String {
+    match &slot.provider {
+        Some(p) => format!("{}/{p}", slot.tool),
+        None => slot.tool.name().to_string(),
     }
 }
 
@@ -307,7 +312,7 @@ pub fn list(
     let mut unsaved_json: Vec<(Slot, Meta)> = vec![];
     let mut any_unverified = false;
 
-    for (n, &tool) in tools.iter().enumerate() {
+    for &tool in tools {
         let views = live_views(store, homes, tool, provider)?;
         let accounts: Vec<Account> = store
             .accounts(tool)
@@ -331,10 +336,6 @@ pub fn list(
             continue;
         }
 
-        if n > 0 {
-            lines.push(Line::Blank);
-        }
-        lines.push(Line::Heading(0, tool.name().into(), bold()));
         let unsaved_of = |slot: &Slot| {
             views.iter().find_map(|v| {
                 (v.slot == *slot)
@@ -344,8 +345,8 @@ pub fn list(
             })
         };
 
-        if tool == Tool::Pi {
-            // Providers in auth.json order, then providers only known from saved accounts.
+        // Slots in display order: pi providers with saved accounts first, then the rest.
+        let slots: Vec<Slot> = if tool == Tool::Pi {
             let mut providers: Vec<String> = views
                 .iter()
                 .filter_map(|v| v.slot.provider.clone())
@@ -357,40 +358,48 @@ pub fn list(
                     providers.push(p.clone());
                 }
             }
-            // Providers with saved accounts first; stable otherwise.
             providers.sort_by_key(|p| !accounts.iter().any(|a| a.provider.as_deref() == Some(p)));
-            if providers.is_empty() {
-                lines.push(Line::Note(
-                    2,
-                    "no logins — log in with `pi` (/login), then `agentctl pi save <name>`".into(),
-                ));
-            }
-            for p in providers {
-                lines.push(Line::Heading(2, p.clone(), fg(AnsiColor::Blue)));
-                for a in accounts
-                    .iter()
-                    .filter(|a| a.provider.as_deref() == Some(&p))
-                {
-                    lines.push(Line::Item(account_item(a, state_of(a, &views), 4)));
-                }
-                let slot = Slot::new(Tool::Pi, Some(p));
-                if let Some(i) = unsaved_of(&slot) {
-                    lines.push(Line::Item(unsaved_item(&slot, i, 4)));
-                }
-            }
+            providers
+                .into_iter()
+                .map(|p| Slot::new(Tool::Pi, Some(p)))
+                .collect()
         } else {
-            for a in &accounts {
-                lines.push(Line::Item(account_item(a, state_of(a, &views), 2)));
+            vec![Slot::new(tool, None)]
+        };
+
+        let mut tool_rows = 0;
+        for slot in &slots {
+            let mut rows: Vec<Item> = accounts
+                .iter()
+                .filter(|a| a.provider == slot.provider)
+                .map(|a| account_item(a, state_of(a, &views), 0))
+                .collect();
+            if let Some(i) = unsaved_of(slot) {
+                rows.push(unsaved_item(slot, i, 0));
             }
-            let slot = Slot::new(tool, None);
-            if let Some(i) = unsaved_of(&slot) {
-                lines.push(Line::Item(unsaved_item(&slot, i, 2)));
-            } else if accounts.is_empty() {
-                lines.push(Line::Note(
-                    2,
-                    format!("no logins — log in with `{tool}`, then `agentctl {tool} save <name>`"),
-                ));
+            for (k, mut item) in rows.into_iter().enumerate() {
+                item.label = Some(if k == 0 {
+                    slot_label(slot)
+                } else {
+                    String::new()
+                });
+                lines.push(Line::Item(item));
+                tool_rows += 1;
             }
+        }
+        if tool_rows == 0 {
+            lines.push(Line::Item(Item {
+                indent: 0,
+                mark: Mark::Unsaved,
+                name: "not logged in".into(),
+                email: String::new(),
+                plan: String::new(),
+                tail: match tool {
+                    Tool::Pi => "→ /login in pi, then: agentctl pi save <name>".into(),
+                    t => format!("→ log in with `{t}`, then: agentctl {t} save <name>"),
+                },
+                label: Some(tool.name().into()),
+            }));
         }
     }
 
@@ -465,10 +474,7 @@ pub fn status(store: &mut Store, homes: &Homes, tools: &[Tool], json: bool) -> R
         }
         for v in views {
             let info = v.info.expect("filtered");
-            let label = match &v.slot.provider {
-                Some(p) => format!("{tool}/{p}"),
-                None => tool.name().to_string(),
-            };
+            let label = slot_label(&v.slot);
             let saved = info
                 .account
                 .or(info.probable)

@@ -6,18 +6,11 @@ leave your default untouched.
 
 ```console
 $ agentctl list
-claude
-  ● work         me@company.com  Max 20x  #1  Company
-    personal     me@gmail.com    Pro      #2
-
-codex
-  ● main         me@gmail.com    Plus     #3
-
-pi
-  anthropic
-    ● claude-b   me@gmail.com    Pro      #4
-  openai-codex
-    ○ not saved  me@company.com  Pro      → agentctl pi save <name> -p openai-codex
+claude           ● work       me@company.com  Max 20x  #1  Company
+                   personal   me@gmail.com    Pro      #2
+codex            ● main       me@gmail.com    Plus     #3
+pi/anthropic     ● claude-b   me@gmail.com    Pro      #4
+pi/openai-codex  ○ not saved  me@company.com  Pro      → agentctl pi save <name> -p openai-codex
 
 $ agentctl claude switch personal
 Switched claude to 'personal' (id 2, me@gmail.com, Pro)
