@@ -666,3 +666,113 @@ mod keychain {
         kc_delete(&live);
     }
 }
+
+// ---------- remove / rename for codex and pi ----------
+
+#[test]
+fn codex_rename_and_remove() {
+    let e = Env::new();
+    codex_login(&e, "alice", "r-alice", "pro");
+    e.ok(&["codex", "save", "work"]);
+    codex_login(&e, "bob", "r-bob", "plus");
+    e.ok(&["codex", "save", "home"]);
+    let work_id = e.id_of("work").to_string();
+
+    // rename by name and by id; collisions and invalid names rejected
+    e.ok(&["codex", "rename", "home", "personal"]);
+    assert!(
+        e.fails(&["codex", "rename", "personal", "work"])
+            .contains("already used")
+    );
+    assert!(
+        e.fails(&["codex", "rename", "personal", "123"])
+            .contains("invalid name")
+    );
+    e.ok(&["codex", "mv", &work_id, "job"]);
+    let list = e.ok(&["codex", "list"]);
+    assert!(
+        list.contains("job") && list.contains("personal") && !list.contains("home"),
+        "{list}"
+    );
+    assert!(e.ok(&["codex", "status"]).contains("'personal'"));
+    // renamed account still switches and keeps its credential
+    e.ok(&["codex", "switch", "job"]);
+    assert_eq!(
+        read(&e.codex().join("auth.json"))["tokens"]["refresh_token"],
+        "r-alice"
+    );
+
+    // remove needs --yes non-interactively; live login is untouched
+    assert!(e.fails(&["codex", "remove", "job"]).contains("--yes"));
+    e.ok(&["codex", "rm", &work_id, "--yes"]);
+    assert!(!e.store().join(format!("secrets/{work_id}.json")).exists());
+    let list = e.ok(&["codex", "list"]);
+    assert!(!list.contains("job") && list.contains("personal"), "{list}");
+    assert_eq!(
+        read(&e.codex().join("auth.json"))["tokens"]["refresh_token"],
+        "r-alice"
+    );
+    assert!(
+        e.fails(&["codex", "remove", "job", "--yes"])
+            .contains("no saved codex account")
+    );
+    // the now-unsaved live login is reported as such
+    assert!(e.ok(&["codex", "status"]).contains("unsaved login"));
+}
+
+#[test]
+fn pi_rename_and_remove_provider_accounts() {
+    let e = Env::new();
+    pi_set(&e, "anthropic", anthropic_entry("acc-A", "ref-A"));
+    pi_set(&e, "openai-codex", pi_codex_entry("xena", "r-xena"));
+    e.ok(&["pi", "save", "claude-a", "--provider", "anthropic"]);
+    e.ok(&["pi", "save", "gpt-x", "--provider", "openai-codex"]);
+    pi_set(&e, "anthropic", anthropic_entry("acc-B", "ref-B"));
+    e.ok(&["pi", "save", "claude-b", "--provider", "anthropic"]);
+
+    // names are unique across pi providers
+    assert!(
+        e.fails(&["pi", "rename", "claude-a", "gpt-x"])
+            .contains("already used")
+    );
+    e.ok(&["pi", "rename", "claude-a", "anthropic-work"]);
+    let list = e.ok(&["pi", "list", "--provider", "anthropic"]);
+    assert!(
+        list.contains("anthropic-work") && list.contains("claude-b") && !list.contains("gpt-x"),
+        "{list}"
+    );
+    e.ok(&["pi", "switch", "anthropic-work"]);
+    let doc = read(&e.pi().join("auth.json"));
+    assert_eq!(doc["anthropic"]["refresh"], "ref-A");
+    assert_eq!(doc["openai-codex"]["refresh"], "r-xena");
+
+    // removing a provider-specific account only drops that saved account
+    let gid = e.id_of("gpt-x").to_string();
+    e.ok(&["pi", "remove", &gid, "--yes"]);
+    let list = e.ok(&["pi", "list"]);
+    assert!(
+        !list.contains("gpt-x") && list.contains("anthropic-work") && list.contains("claude-b"),
+        "{list}"
+    );
+    let doc = read(&e.pi().join("auth.json"));
+    assert_eq!(
+        doc["openai-codex"]["refresh"], "r-xena",
+        "live entry untouched by remove"
+    );
+    assert_eq!(doc["anthropic"]["refresh"], "ref-A");
+    let status = e.ok(&["pi", "status"]);
+    assert!(
+        status.contains("pi/openai-codex: unsaved")
+            && status.contains("pi/anthropic: 'anthropic-work'"),
+        "{status}"
+    );
+
+    // removing the active anthropic account leaves the other anthropic account switchable
+    e.ok(&["pi", "remove", "anthropic-work", "--yes"]);
+    e.ok(&["pi", "switch", "claude-b"]);
+    assert_eq!(
+        read(&e.pi().join("auth.json"))["anthropic"]["refresh"],
+        "ref-B"
+    );
+    assert_eq!(e.state()["accounts"].as_array().unwrap().len(), 1);
+}
