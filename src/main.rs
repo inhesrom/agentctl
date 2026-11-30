@@ -5,6 +5,7 @@ mod jwt;
 mod keychain;
 mod ops;
 mod paths;
+mod render;
 mod store;
 mod tools;
 mod update;
@@ -40,10 +41,18 @@ enum Cmd {
         cmd: ToolCmd,
     },
     /// Show the active login of every tool
-    Status,
+    Status {
+        /// Machine-readable output
+        #[arg(long)]
+        json: bool,
+    },
     /// List saved accounts of every tool
     #[command(visible_alias = "ls")]
-    List,
+    List {
+        /// Machine-readable output
+        #[arg(long)]
+        json: bool,
+    },
     /// Update agentctl to the latest GitHub release
     Update {
         /// Only report whether an update is available
@@ -82,12 +91,15 @@ enum ToolCmd {
         #[arg(long)]
         force: bool,
     },
-    /// List saved accounts (* marks the active one)
+    /// List saved accounts (● marks the active one)
     #[command(visible_alias = "ls")]
     List {
         /// pi only: show one provider
         #[arg(long, short)]
         provider: Option<String>,
+        /// Machine-readable output
+        #[arg(long)]
+        json: bool,
     },
     /// Make a saved account the active login
     #[command(visible_alias = "use")]
@@ -98,7 +110,11 @@ enum ToolCmd {
         provider: Option<String>,
     },
     /// Show the active login
-    Status,
+    Status {
+        /// Machine-readable output
+        #[arg(long)]
+        json: bool,
+    },
     /// Delete a saved account (the live login is not changed)
     #[command(visible_alias = "rm")]
     Remove {
@@ -129,9 +145,9 @@ fn run_tool(tool: Tool, cmd: ToolCmd) -> Result<i32> {
             provider,
             force,
         } => ops::save(tool, &name, provider, force)?,
-        ToolCmd::List { provider } => ops::list(Some(tool), provider)?,
+        ToolCmd::List { provider, json } => ops::list(Some(tool), provider, json)?,
         ToolCmd::Switch { target, provider } => ops::switch(tool, &target, provider)?,
-        ToolCmd::Status => ops::status(Some(tool))?,
+        ToolCmd::Status { json } => ops::status(Some(tool), json)?,
         ToolCmd::Remove { target, yes } => ops::remove(tool, &target, yes)?,
         ToolCmd::Rename { from, to } => ops::rename(tool, &from, &to)?,
         ToolCmd::Exec {
@@ -189,8 +205,8 @@ fn main() {
         Cmd::Claude { cmd } => run_tool(Tool::Claude, cmd),
         Cmd::Codex { cmd } => run_tool(Tool::Codex, cmd),
         Cmd::Pi { cmd } => run_tool(Tool::Pi, cmd),
-        Cmd::Status => ops::status(None).map(|_| 0),
-        Cmd::List => ops::list(None, None).map(|_| 0),
+        Cmd::Status { json } => ops::status(None, json).map(|_| 0),
+        Cmd::List { json } => ops::list(None, None, json).map(|_| 0),
         Cmd::Update { check, force } => update::update(check, force).map(|_| 0),
         Cmd::Probe {
             tool,

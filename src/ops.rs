@@ -193,7 +193,7 @@ fn describe(meta: &Meta) -> String {
         parts.push(e.clone());
     }
     if let Some(p) = &meta.plan {
-        parts.push(p.clone());
+        parts.push(crate::render::plan_label(p));
     }
     if parts.is_empty() {
         "unknown account".into()
@@ -273,164 +273,30 @@ pub fn save(tool: Tool, name: &str, provider: Option<String>, force: bool) -> Re
     Ok(())
 }
 
-struct SlotView {
-    slot: Slot,
-    info: Option<LiveInfo>,
+fn tool_list(tool: Option<Tool>) -> Vec<Tool> {
+    tool.map(|t| vec![t]).unwrap_or(ALL_TOOLS.to_vec())
 }
 
-fn live_views(
-    store: &mut Store,
-    homes: &Homes,
-    tool: Tool,
-    provider: Option<&str>,
-) -> Result<Vec<SlotView>> {
-    let mut out = vec![];
-    for slot in tools::live_slots(homes, tool)? {
-        if provider.is_some_and(|p| slot.provider.as_deref() != Some(p)) {
-            continue;
-        }
-        let info = inspect_live(store, homes, &slot, true, false)?;
-        out.push(SlotView { slot, info });
-    }
-    Ok(out)
-}
-
-fn print_table(rows: &[Vec<String>]) {
-    let cols = rows.iter().map(Vec::len).max().unwrap_or(0);
-    let widths: Vec<usize> = (0..cols)
-        .map(|c| {
-            rows.iter()
-                .map(|r| r.get(c).map_or(0, |s| s.chars().count()))
-                .max()
-                .unwrap_or(0)
-        })
-        .collect();
-    for r in rows {
-        let mut line = String::new();
-        for (c, cell) in r.iter().enumerate() {
-            if c + 1 == r.len() {
-                line.push_str(cell);
-            } else {
-                line.push_str(&format!("{cell:<w$}  ", w = widths[c]));
-            }
-        }
-        println!("{}", line.trim_end());
-    }
-}
-
-fn list_tool(store: &mut Store, homes: &Homes, tool: Tool, provider: Option<&str>) -> Result<()> {
-    let views = live_views(store, homes, tool, provider)?;
-    let accounts: Vec<Account> = store
-        .accounts(tool)
-        .filter(|a| provider.is_none_or(|p| a.provider.as_deref() == Some(p)))
-        .cloned()
-        .collect();
-    println!("{tool}:");
-    if accounts.is_empty() {
-        println!(
-            "  (no saved accounts — log in with `{tool}`, then `agentctl {tool} save <name>`)"
-        );
-    } else {
-        let pi = tool == Tool::Pi;
-        let mut header = vec!["".to_string(), "ID".into(), "NAME".into()];
-        if pi {
-            header.push("PROVIDER".into());
-        }
-        header.extend(["EMAIL".into(), "PLAN".into(), "ORG".into()]);
-        let mut rows = vec![header];
-        for a in &accounts {
-            let mark = if views
-                .iter()
-                .any(|v| v.info.as_ref().is_some_and(|i| i.account == Some(a.id)))
-            {
-                "*"
-            } else if views
-                .iter()
-                .any(|v| v.info.as_ref().is_some_and(|i| i.probable == Some(a.id)))
-            {
-                "?"
-            } else {
-                ""
-            };
-            let mut row = vec![format!("  {mark}"), a.id.to_string(), a.name.clone()];
-            if pi {
-                row.push(a.provider.clone().unwrap_or_default());
-            }
-            let dash = |o: &Option<String>| o.clone().unwrap_or_else(|| "-".into());
-            row.extend([dash(&a.meta.email), dash(&a.meta.plan), dash(&a.meta.org)]);
-            rows.push(row);
-        }
-        print_table(&rows);
-    }
-    for v in &views {
-        if let Some(i) = &v.info
-            && i.account.is_none()
-            && i.probable.is_none()
-        {
-            let flag = v
-                .slot
-                .provider
-                .as_ref()
-                .map(|p| format!(" --provider {p}"))
-                .unwrap_or_default();
-            println!(
-                "  current {} login ({}) is not saved: agentctl {tool} save <name>{flag}",
-                v.slot,
-                describe(&i.meta)
-            );
-        }
-    }
-    Ok(())
-}
-
-pub fn list(tool: Option<Tool>, provider: Option<String>) -> Result<()> {
+pub fn list(tool: Option<Tool>, provider: Option<String>, json: bool) -> Result<()> {
     if let Some(t) = tool {
         check_provider(t, &provider)?;
     }
     let homes = Homes::native()?;
     let mut store = Store::open()?;
-    let tools: Vec<Tool> = tool.map(|t| vec![t]).unwrap_or(ALL_TOOLS.to_vec());
-    for (i, t) in tools.iter().enumerate() {
-        if i > 0 {
-            println!();
-        }
-        list_tool(&mut store, &homes, *t, provider.as_deref())?;
-    }
-    if tools.iter().any(|t| store.accounts(*t).count() > 0) {
-        println!("\n  * active   ? probably active (unverified)");
-    }
+    crate::render::list(
+        &mut store,
+        &homes,
+        &tool_list(tool),
+        provider.as_deref(),
+        json,
+    )?;
     store.save()
 }
 
-pub fn status(tool: Option<Tool>) -> Result<()> {
+pub fn status(tool: Option<Tool>, json: bool) -> Result<()> {
     let homes = Homes::native()?;
     let mut store = Store::open()?;
-    let tools: Vec<Tool> = tool.map(|t| vec![t]).unwrap_or(ALL_TOOLS.to_vec());
-    for t in tools {
-        let views = live_views(&mut store, &homes, t, None)?;
-        if views.is_empty() || views.iter().all(|v| v.info.is_none()) {
-            println!("{t}: not logged in");
-            continue;
-        }
-        for v in views {
-            let name = match &v.slot.provider {
-                Some(p) => format!("{t}/{p}"),
-                None => t.to_string(),
-            };
-            match v.info {
-                None => println!("{name}: not logged in"),
-                Some(i) => {
-                    if let Some(a) = i.account.and_then(|id| store.get(id)) {
-                        println!("{name}: {}", label(a));
-                    } else if let Some(a) = i.probable.and_then(|id| store.get(id)) {
-                        println!("{name}: probably {} (token changed; unverified)", label(a));
-                    } else {
-                        println!("{name}: unsaved login ({})", describe(&i.meta));
-                    }
-                }
-            }
-        }
-    }
+    crate::render::status(&mut store, &homes, &tool_list(tool), json)?;
     store.save()
 }
 

@@ -1,6 +1,6 @@
 [package]
 name = "agentctl"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 rust-version = "1.88"
 description = "Store several logins for Claude Code, Codex and pi, and switch between them"
@@ -24,6 +24,8 @@ ureq = { version = "3.5.2", default-features = false, features = ["rustls"] }
 flate2 = "1.1.11"
 tar = { version = "0.4.46", default-features = false }
 zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
+anstream = "1.0.0"
+anstyle = "1.0.14"
 
 [dev-dependencies]
 tempfile = "3.27.0"

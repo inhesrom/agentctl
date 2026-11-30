@@ -5,14 +5,22 @@ switch the active login with one command, or run a single session under another 
 leave your default untouched.
 
 ```console
-$ agentctl claude list
-claude:
-     ID  NAME      EMAIL              PLAN     ORG
-  *  1   work      me@company.com     max 20x  Company
-     2   personal  me@gmail.com       pro      -
+$ agentctl list
+claude
+  ● work         me@company.com  Max 20x  #1  Company
+    personal     me@gmail.com    Pro      #2
+
+codex
+  ● main         me@gmail.com    Plus     #3
+
+pi
+  anthropic
+    ● claude-b   me@gmail.com    Pro      #4
+  openai-codex
+    ○ not saved  me@company.com  Pro      → agentctl pi save <name> -p openai-codex
 
 $ agentctl claude switch personal
-Switched claude to 'personal' (id 2, me@gmail.com, pro)
+Switched claude to 'personal' (id 2, me@gmail.com, Pro)
 
 $ agentctl codex exec side-project -- --model gpt-5   # one session, default login unchanged
 ```
@@ -63,7 +71,7 @@ agentctl claude save work
 claude            # /login with your personal account
 agentctl claude save personal
 
-agentctl claude list               # * marks the active login
+agentctl claude list               # ● marks the active login
 agentctl claude switch work        # or by id: agentctl claude switch 1
 agentctl status                    # active login of every tool
 ```
@@ -77,13 +85,14 @@ Codex works the same way (`codex login`, then `agentctl codex save <name>`).
 | Command | What it does |
 |---|---|
 | `agentctl <tool> save <name> [--force]` | Save the current login under a name. Saving the same account again updates the saved copy instead of creating a duplicate. |
-| `agentctl <tool> list` (`ls`) | List saved accounts with email, plan and org. `*` marks the active one. |
+| `agentctl <tool> list` (`ls`) | List saved accounts with email and plan. `●` marks the active one; `○ not saved` shows a live login you haven't saved yet. |
 | `agentctl <tool> switch <account>` (`use`) | Make a saved account the active login. |
 | `agentctl <tool> status` | Show the active login. |
 | `agentctl <tool> exec <account> [-- args…]` | Run the tool once under a saved account, without changing the active login. |
 | `agentctl <tool> rename <account> <new-name>` (`mv`) | Rename a saved account. |
 | `agentctl <tool> remove <account> [--yes]` (`rm`) | Delete a saved account. The live login is not touched. |
 | `agentctl status` / `agentctl list` | Every tool at once. |
+| `--json` on `list` / `status` | Machine-readable output for scripts and status bars. |
 | `agentctl update [--check]` | Update agentctl itself. |
 
 ### pi
@@ -179,6 +188,7 @@ profiles/<id>/      exec homes
 | `AGENTCTL_OFFLINE=1` | No network lookups for account identity |
 | `AGENTCTL_CLAUDE_STORE=file` | On macOS, use `.credentials.json` instead of the Keychain |
 | `AGENTCTL_CLAUDE_BIN`, `AGENTCTL_CODEX_BIN`, `AGENTCTL_PI_BIN` | Executable that `exec` runs |
+| `NO_COLOR` / `CLICOLOR_FORCE` | Disable / force colored output (colors are off automatically when piped) |
 | `GITHUB_TOKEN` | Optional, for `agentctl update` rate limits |
 
 ## Development

@@ -96,6 +96,44 @@ impl Env {
             .as_u64()
             .unwrap()
     }
+    /// `state` of a saved account from `list --json`.
+    fn state_of(&self, tool: &str, name: &str) -> String {
+        let v: Value = serde_json::from_str(&self.ok(&[tool, "list", "--json"])).unwrap();
+        v["accounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["name"] == name)
+            .unwrap_or_else(|| panic!("no account {name} in {v}"))["state"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+    /// `tool[/provider]` -> active account name, "unsaved" or "logged out", from `status --json`.
+    fn status_map(&self, args: &[&str]) -> std::collections::BTreeMap<String, String> {
+        let mut a = args.to_vec();
+        a.push("--json");
+        let v: Value = serde_json::from_str(&self.ok(&a)).unwrap();
+        v.as_array()
+            .unwrap()
+            .iter()
+            .map(|s| {
+                let key = match s["provider"].as_str() {
+                    Some(p) => format!("{}/{p}", s["tool"].as_str().unwrap()),
+                    None => s["tool"].as_str().unwrap().to_string(),
+                };
+                let val = if s["logged_in"] == false {
+                    "logged out".to_string()
+                } else {
+                    s["account"]["name"]
+                        .as_str()
+                        .unwrap_or("unsaved")
+                        .to_string()
+                };
+                (key, val)
+            })
+            .collect()
+    }
     fn secret(&self, name: &str) -> Value {
         read(
             &self
@@ -167,8 +205,10 @@ fn claude_save_list_switch_writeback_rename_remove() {
     let list = e.ok(&["claude", "list"]);
     assert!(list.contains("work") && list.contains("personal"), "{list}");
     let active_line = list.lines().find(|l| l.contains("personal")).unwrap();
-    assert!(active_line.trim_start().starts_with('*'), "{list}");
-    assert!(list.contains("max 5x"));
+    assert!(active_line.trim_start().starts_with('●'), "{list}");
+    assert!(list.contains("Max 5x"), "{list}");
+    assert_eq!(e.state_of("claude", "personal"), "active");
+    assert_eq!(e.state_of("claude", "work"), "inactive");
 
     // Claude refreshes bob's token on its own; switching away must save it first.
     claude_login(&e, "bob", "r-bob-rotated");
@@ -206,7 +246,7 @@ fn claude_save_list_switch_writeback_rename_remove() {
     assert!(backups.len() >= 2);
 
     e.ok(&["claude", "rename", "personal", "bob"]);
-    assert!(e.ok(&["claude", "status"]).contains("'bob'"));
+    assert_eq!(e.status_map(&["claude", "status"])["claude"], "bob");
     assert!(
         e.fails(&["claude", "rename", "bob", "work"])
             .contains("already used")
@@ -283,7 +323,7 @@ fn codex_save_switch_writeback_dedupe() {
 
     let list = e.ok(&["codex", "list"]);
     assert!(
-        list.contains("alice@example.com") && list.contains("pro") && list.contains("plus"),
+        list.contains("alice@example.com") && list.contains("Pro") && list.contains("Plus"),
         "{list}"
     );
 
@@ -294,9 +334,10 @@ fn codex_save_switch_writeback_dedupe() {
         read(&e.codex().join("auth.json"))["tokens"]["refresh_token"],
         "r-alice"
     );
-    let status = e.ok(&["status"]);
-    assert!(status.contains("codex: 'work'"), "{status}");
-    assert!(status.contains("claude: not logged in"), "{status}");
+    let status = e.status_map(&["status"]);
+    assert_eq!(status["codex"], "work");
+    assert_eq!(status["claude"], "logged out");
+    assert!(e.ok(&["status"]).contains("not logged in"));
 }
 
 // ---------- pi ----------
@@ -360,12 +401,14 @@ fn pi_per_provider_switch_preserves_other_entries() {
     assert_eq!(doc["openai-codex"]["refresh"], "r-xena");
     assert_eq!(doc["anthropic"]["refresh"], "ref-A");
 
-    let status = e.ok(&["pi", "status"]);
+    let status = e.status_map(&["pi", "status"]);
+    assert_eq!(status["pi/anthropic"], "claude-a");
+    assert_eq!(status["pi/openai-codex"], "gpt-x");
+    assert_eq!(status["pi/xai"], "unsaved");
     assert!(
-        status.contains("pi/anthropic: 'claude-a'") && status.contains("pi/openai-codex: 'gpt-x'"),
-        "{status}"
+        e.ok(&["pi", "status"])
+            .contains("→ agentctl pi save <name> -p xai")
     );
-    assert!(status.contains("pi/xai: unsaved"), "{status}");
 }
 
 /// Minimal HTTP server standing in for api.anthropic.com/api/oauth/profile.
@@ -422,12 +465,8 @@ fn pi_anthropic_identity_via_profile_and_rotation_writeback() {
     e.ok(&["pi", "save", "b"]);
     // pi refreshes B: both opaque tokens change; identity resolved online
     pi_set(&e, "anthropic", anthropic_entry("acc-B2", "ref-B2"));
-    let list = e.ok(&["pi", "list"]);
-    assert!(
-        list.lines()
-            .any(|l| l.contains(" b ") && l.trim_start().starts_with('*')),
-        "{list}"
-    );
+    assert_eq!(e.state_of("pi", "b"), "active");
+    assert_eq!(e.state_of("pi", "a"), "inactive");
     e.ok(&["pi", "switch", "a"]);
     assert_eq!(e.secret("b")["refresh"], "ref-B2");
     assert_eq!(
@@ -694,7 +733,7 @@ fn codex_rename_and_remove() {
         list.contains("job") && list.contains("personal") && !list.contains("home"),
         "{list}"
     );
-    assert!(e.ok(&["codex", "status"]).contains("'personal'"));
+    assert_eq!(e.status_map(&["codex", "status"])["codex"], "personal");
     // renamed account still switches and keeps its credential
     e.ok(&["codex", "switch", "job"]);
     assert_eq!(
@@ -717,7 +756,8 @@ fn codex_rename_and_remove() {
             .contains("no saved codex account")
     );
     // the now-unsaved live login is reported as such
-    assert!(e.ok(&["codex", "status"]).contains("unsaved login"));
+    assert_eq!(e.status_map(&["codex", "status"])["codex"], "unsaved");
+    assert!(e.ok(&["codex", "status"]).contains("not saved"));
 }
 
 #[test]
@@ -760,12 +800,9 @@ fn pi_rename_and_remove_provider_accounts() {
         "live entry untouched by remove"
     );
     assert_eq!(doc["anthropic"]["refresh"], "ref-A");
-    let status = e.ok(&["pi", "status"]);
-    assert!(
-        status.contains("pi/openai-codex: unsaved")
-            && status.contains("pi/anthropic: 'anthropic-work'"),
-        "{status}"
-    );
+    let status = e.status_map(&["pi", "status"]);
+    assert_eq!(status["pi/openai-codex"], "unsaved");
+    assert_eq!(status["pi/anthropic"], "anthropic-work");
 
     // removing the active anthropic account leaves the other anthropic account switchable
     e.ok(&["pi", "remove", "anthropic-work", "--yes"]);
