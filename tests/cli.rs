@@ -702,6 +702,34 @@ mod keychain {
             kc_read(&psvc).is_none(),
             "profile keychain item removed with the account"
         );
+
+        // login: the fake harness writes the temp home's keychain item; agentctl saves it and
+        // deletes the item together with the temp home.
+        let (out, _) = e.login_ok("claude", "carol", &["claude", "login", "carol"]);
+        assert!(out.contains("carol@example.com"), "{out}");
+        assert_eq!(
+            e.secret("carol")["claudeAiOauth"]["refreshToken"],
+            "r-carol"
+        );
+        assert!(e.tmp_empty());
+        let dump = Command::new("security")
+            .arg("dump-keychain")
+            .output()
+            .unwrap();
+        let dump = String::from_utf8_lossy(&dump.stdout);
+        let live_svc = format!("\"{live}\"");
+        let leftovers = dump
+            .lines()
+            .filter(|l| l.contains("Claude Code-credentials-") && !l.contains(&live_svc))
+            .count();
+        assert_eq!(
+            leftovers, 0,
+            "temporary login keychain item removed:\n{dump}"
+        );
+        assert_eq!(
+            kc_read(&live).unwrap()["claudeAiOauth"]["refreshToken"],
+            "r-alice"
+        );
         kc_delete(&live);
     }
 }
@@ -812,4 +840,207 @@ fn pi_rename_and_remove_provider_accounts() {
         "ref-B"
     );
     assert_eq!(e.state()["accounts"].as_array().unwrap().len(), 1);
+}
+
+// ---------- login ----------
+
+impl Env {
+    /// Run `agentctl <args>` with the fake harness signing in as `who`.
+    fn login_as(&self, tool: &str, who: &str, args: &[&str]) -> (Output, Vec<String>) {
+        let args_out = self.root.join("login-args.txt");
+        let _ = fs::remove_file(&args_out);
+        let o = self
+            .cmd(args)
+            .env("AGENTCTL_FAKE_HARNESS", tool)
+            .env("AGENTCTL_FAKE_WHO", who)
+            .env("AGENTCTL_FAKE_ARGS_OUT", &args_out)
+            .output()
+            .unwrap();
+        let seen = fs::read_to_string(&args_out)
+            .map(|s| s.lines().map(String::from).collect())
+            .unwrap_or_default();
+        (o, seen)
+    }
+    fn login_ok(&self, tool: &str, who: &str, args: &[&str]) -> (String, Vec<String>) {
+        let (o, seen) = self.login_as(tool, who, args);
+        let out =
+            String::from_utf8_lossy(&o.stdout).to_string() + &String::from_utf8_lossy(&o.stderr);
+        assert!(o.status.success(), "agentctl {args:?} failed:\n{out}");
+        (out, seen)
+    }
+    fn tmp_empty(&self) -> bool {
+        fs::read_dir(self.store().join("tmp")).map_or(true, |mut d| d.next().is_none())
+    }
+}
+
+#[test]
+fn codex_login_saves_without_touching_default() {
+    let e = Env::new();
+    codex_login(&e, "alice", "r-alice", "pro");
+    e.ok(&["codex", "save", "work"]);
+    let before = fs::read(e.codex().join("auth.json")).unwrap();
+
+    let (out, seen) = e.login_ok("codex", "bob", &["codex", "login", "home", "--headless"]);
+    assert!(
+        out.contains("Saved codex account 'home'") && out.contains("bob@example.com"),
+        "{out}"
+    );
+    assert_eq!(
+        seen,
+        [
+            "login",
+            "-c",
+            "cli_auth_credentials_store=\"file\"",
+            "--device-auth"
+        ]
+    );
+    assert_eq!(
+        fs::read(e.codex().join("auth.json")).unwrap(),
+        before,
+        "default login untouched"
+    );
+    assert_eq!(e.secret("home")["tokens"]["refresh_token"], "r-bob");
+    assert_eq!(e.state_of("codex", "home"), "inactive");
+    assert_eq!(e.state_of("codex", "work"), "active");
+    assert!(e.tmp_empty(), "temporary login home removed");
+
+    // signing in again as an already-saved account refreshes it instead of duplicating
+    let (out, _) = e.login_ok("codex", "bob", &["codex", "login", "other"]);
+    assert!(out.contains("already saved as 'home'"), "{out}");
+    assert_eq!(e.state()["accounts"].as_array().unwrap().len(), 2);
+
+    // a different account under an existing name needs --force
+    let (o, _) = e.login_as("codex", "carol", &["codex", "login", "home"]);
+    assert!(!o.status.success());
+    assert!(String::from_utf8_lossy(&o.stderr).contains("--force"));
+    assert_eq!(e.secret("home")["tokens"]["refresh_token"], "r-bob");
+    e.login_ok("codex", "carol", &["codex", "login", "home", "--force"]);
+    assert_eq!(e.secret("home")["tokens"]["refresh_token"], "r-carol");
+    assert!(e.tmp_empty());
+}
+
+#[test]
+fn claude_login_with_switch_and_passthrough_args() {
+    let e = Env::new();
+    claude_login(&e, "alice", "r-alice");
+    e.ok(&["claude", "save", "work"]);
+
+    let (out, seen) = e.login_ok(
+        "claude",
+        "bob",
+        &[
+            "claude",
+            "login",
+            "personal",
+            "--switch",
+            "--",
+            "--email",
+            "bob@example.com",
+        ],
+    );
+    assert_eq!(seen, ["auth", "login", "--email", "bob@example.com"]);
+    assert!(out.contains("Switched claude to 'personal'"), "{out}");
+    let g = read(&e.claude().join(".claude.json"));
+    assert_eq!(g["oauthAccount"]["emailAddress"], "bob@example.com");
+    assert_eq!(g["numStartups"], 7, "other .claude.json keys preserved");
+    assert_eq!(
+        read(&e.claude().join(".credentials.json"))["claudeAiOauth"]["refreshToken"],
+        "r-bob"
+    );
+    assert_eq!(e.state_of("claude", "personal"), "active");
+    assert!(e.tmp_empty());
+}
+
+#[test]
+fn login_of_active_account_refreshes_default_login() {
+    let e = Env::new();
+    codex_login(&e, "alice", "r-old", "pro");
+    e.ok(&["codex", "save", "work"]);
+    let (out, _) = e.login_ok("codex", "alice", &["codex", "login", "work"]);
+    assert!(out.contains("active codex login"), "{out}");
+    assert_eq!(
+        read(&e.codex().join("auth.json"))["tokens"]["refresh_token"],
+        "r-alice"
+    );
+    assert_eq!(e.secret("work")["tokens"]["refresh_token"], "r-alice");
+}
+
+#[test]
+fn pi_login_requires_provider_and_saves_one_entry() {
+    let e = Env::new();
+    pi_set(&e, "anthropic", anthropic_entry("acc-A", "ref-A"));
+    pi_set(
+        &e,
+        "xai",
+        json!({"type": "oauth", "access": "x", "refresh": "xr", "expires": 1}),
+    );
+    let before = fs::read(e.pi().join("auth.json")).unwrap();
+
+    assert!(e.fails(&["pi", "login", "gpt"]).contains("--provider"));
+    let (out, seen) = e.login_ok(
+        "pi",
+        "yuri",
+        &["pi", "login", "gpt", "-p", "openai-codex", "--no-browser"],
+    );
+    assert_eq!(seen, ["auth", "login", "openai-codex", "--no-browser"]);
+    assert!(out.contains("yuri@example.com"), "{out}");
+    assert_eq!(
+        fs::read(e.pi().join("auth.json")).unwrap(),
+        before,
+        "default auth.json untouched"
+    );
+    let saved = e.secret("gpt");
+    assert_eq!(saved["refresh"], "r-yuri");
+    assert!(
+        saved.get("anthropic").is_none(),
+        "only the provider entry is saved"
+    );
+
+    // switching it in adds the provider and keeps the others
+    e.ok(&["pi", "switch", "gpt"]);
+    let doc = read(&e.pi().join("auth.json"));
+    assert_eq!(doc["openai-codex"]["refresh"], "r-yuri");
+    assert_eq!(doc["anthropic"]["refresh"], "ref-A");
+    assert_eq!(doc["xai"]["refresh"], "xr");
+    assert!(e.tmp_empty());
+}
+
+#[test]
+fn failed_login_saves_nothing_and_cleans_up() {
+    let e = Env::new();
+    let o = e
+        .cmd(&["codex", "login", "x"])
+        .env("AGENTCTL_FAKE_HARNESS", "codex")
+        .env("AGENTCTL_FAKE_EXIT", "3")
+        .output()
+        .unwrap();
+    assert!(!o.status.success());
+    assert!(String::from_utf8_lossy(&o.stderr).contains("nothing was saved"));
+    // exited 0 but wrote no credential
+    let (o, _) = e.login_as("codex", "", &["codex", "login", "x"]);
+    assert!(!o.status.success());
+    assert!(String::from_utf8_lossy(&o.stderr).contains("credential was written"));
+    assert!(
+        !e.store().join("state.json").exists()
+            || e.state()["accounts"].as_array().unwrap().is_empty()
+    );
+    assert!(e.tmp_empty());
+    assert!(
+        e.fails(&["claude", "login", "x", "-p", "anthropic"])
+            .contains("only applies to pi")
+    );
+
+    // leftovers from a killed login are swept once they are stale
+    #[cfg(unix)]
+    {
+        let stale = e.store().join("tmp/login-1-1");
+        fs::create_dir_all(&stale).unwrap();
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(7200);
+        fs::File::open(&stale).unwrap().set_modified(old).unwrap();
+        let fresh = e.store().join("tmp/login-2-2");
+        fs::create_dir_all(&fresh).unwrap();
+        let _ = e.login_as("codex", "", &["codex", "login", "y"]);
+        assert!(!stale.exists(), "stale login home swept");
+        assert!(fresh.exists(), "recent login home left alone");
+    }
 }

@@ -167,7 +167,7 @@ fn wrap(bin: PathBuf) -> Command {
     }
 }
 
-fn run(mut cmd: Command, args: &[OsString]) -> Result<i32> {
+pub fn run(mut cmd: Command, args: &[OsString]) -> Result<i32> {
     // The child shares our terminal; Ctrl-C goes to it. Ignore it here so we can write back.
     let _ = ctrlc::set_handler(|| {});
     let status = cmd

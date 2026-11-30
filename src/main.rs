@@ -3,6 +3,7 @@ mod exec;
 mod fsutil;
 mod jwt;
 mod keychain;
+mod login;
 mod ops;
 mod paths;
 mod render;
@@ -81,6 +82,26 @@ enum Cmd {
 
 #[derive(Subcommand)]
 enum ToolCmd {
+    /// Sign in to another account with the tool's own login and save it (current login unchanged)
+    Login {
+        /// Name to save the new account under
+        name: String,
+        /// pi provider to sign in to, e.g. anthropic or openai-codex (required for pi)
+        #[arg(long, short)]
+        provider: Option<String>,
+        /// No browser on this machine: use a device code / copy-paste sign-in
+        #[arg(long, visible_alias = "no-browser")]
+        headless: bool,
+        /// Make the new account the active login afterwards
+        #[arg(long, short)]
+        switch: bool,
+        /// Replace an existing account with the same name even if it is a different account
+        #[arg(long)]
+        force: bool,
+        /// Extra arguments for the tool's login command (after --), e.g. -- --sso
+        #[arg(last = true)]
+        args: Vec<OsString>,
+    },
     /// Save the currently logged-in account under a name
     Save {
         name: String,
@@ -140,6 +161,26 @@ enum ToolCmd {
 
 fn run_tool(tool: Tool, cmd: ToolCmd) -> Result<i32> {
     match cmd {
+        ToolCmd::Login {
+            name,
+            provider,
+            headless,
+            switch,
+            force,
+            args,
+        } => {
+            return login::login(
+                tool,
+                &name,
+                login::LoginOpts {
+                    provider,
+                    force,
+                    headless,
+                    switch,
+                    args,
+                },
+            );
+        }
         ToolCmd::Save {
             name,
             provider,
@@ -200,6 +241,13 @@ fn probe(
 }
 
 fn main() {
+    let argv: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    if let Some(code) = login::fake_harness(&argv) {
+        std::process::exit(code);
+    }
     let cli = Cli::parse();
     let result = match cli.cmd {
         Cmd::Claude { cmd } => run_tool(Tool::Claude, cmd),

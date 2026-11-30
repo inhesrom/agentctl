@@ -187,7 +187,7 @@ fn save_slot(homes: &Homes, tool: Tool, provider: Option<String>) -> Result<Slot
     }
 }
 
-fn describe(meta: &Meta) -> String {
+pub fn describe(meta: &Meta) -> String {
     let mut parts = vec![];
     if let Some(e) = &meta.email {
         parts.push(e.clone());
@@ -202,7 +202,7 @@ fn describe(meta: &Meta) -> String {
     }
 }
 
-fn label(a: &Account) -> String {
+pub fn label(a: &Account) -> String {
     format!("'{}' (id {}, {})", a.name, a.id, describe(&a.meta))
 }
 
