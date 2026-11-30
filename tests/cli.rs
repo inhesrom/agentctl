@@ -623,6 +623,9 @@ mod keychain {
         let mut e = Env::new();
         e.extra
             .push(("AGENTCTL_CLAUDE_STORE".into(), "keychain".into()));
+        // `security` finds the user's keychains through $HOME; keep the real one.
+        e.extra
+            .push(("HOME".into(), std::env::var("HOME").unwrap()));
         let live = service(&e.claude());
         login(&e, "alice", "r-alice");
         e.ok(&["claude", "save", "work"]);

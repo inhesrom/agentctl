@@ -79,10 +79,20 @@ fn api_base() -> String {
 }
 
 fn extract(archive: &[u8], asset: &str) -> Result<Vec<u8>> {
-    #[cfg(not(windows))]
-    {
-        let _ = asset;
-        use std::io::Read;
+    use std::io::Read;
+    if asset.ends_with(".zip") {
+        let mut zip = zip::ZipArchive::new(std::io::Cursor::new(archive))?;
+        for i in 0..zip.len() {
+            let mut f = zip.by_index(i)?;
+            let name = f.name()?.to_string();
+            let is_bin = name.rsplit(['/', '\\']).next() == Some(BIN);
+            if is_bin && f.is_file() {
+                let mut out = vec![];
+                f.read_to_end(&mut out)?;
+                return Ok(out);
+            }
+        }
+    } else {
         let gz = flate2::read::GzDecoder::new(archive);
         let mut tar = tar::Archive::new(gz);
         for entry in tar.entries()? {
@@ -96,26 +106,8 @@ fn extract(archive: &[u8], asset: &str) -> Result<Vec<u8>> {
                 return Ok(out);
             }
         }
-        bail!("{BIN} not found in the release archive")
     }
-    #[cfg(windows)]
-    {
-        let _ = asset;
-        use std::io::Read;
-        let mut zip = zip::ZipArchive::new(std::io::Cursor::new(archive))?;
-        for i in 0..zip.len() {
-            let mut f = zip.by_index(i)?;
-            let is_bin = std::path::Path::new(f.name())
-                .file_name()
-                .is_some_and(|n| n.to_str() == Some(BIN));
-            if is_bin && f.is_file() {
-                let mut out = vec![];
-                f.read_to_end(&mut out)?;
-                return Ok(out);
-            }
-        }
-        bail!("{BIN} not found in the release archive")
-    }
+    bail!("{BIN} not found in the release archive")
 }
 
 pub fn update(check: bool, force: bool) -> Result<()> {
@@ -223,6 +215,32 @@ mod tests {
                     target_os = "windows"
                 )))
         );
+    }
+
+    #[test]
+    fn extracts_tar_gz_and_zip() {
+        use std::io::Write;
+        let payload = b"binary-bytes";
+        // tar.gz
+        let mut tb = tar::Builder::new(flate2::write::GzEncoder::new(
+            vec![],
+            flate2::Compression::default(),
+        ));
+        let mut h = tar::Header::new_gnu();
+        h.set_size(payload.len() as u64);
+        h.set_mode(0o755);
+        h.set_cksum();
+        tb.append_data(&mut h, BIN, &payload[..]).unwrap();
+        let tgz = tb.into_inner().unwrap().finish().unwrap();
+        assert_eq!(extract(&tgz, "x.tar.gz").unwrap(), payload);
+        // zip
+        let mut zw = zip::ZipWriter::new(std::io::Cursor::new(vec![]));
+        zw.start_file(BIN, zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zw.write_all(payload).unwrap();
+        let z = zw.finish().unwrap().into_inner();
+        assert_eq!(extract(&z, "x.zip").unwrap(), payload);
+        assert!(extract(&z, "x.tar.gz").is_err());
     }
 
     #[test]
