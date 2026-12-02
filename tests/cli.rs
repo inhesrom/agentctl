@@ -55,6 +55,12 @@ impl Env {
             .env("AGENTCTL_CLAUDE_BIN", BIN)
             .env("AGENTCTL_CODEX_BIN", BIN)
             .env("AGENTCTL_PI_BIN", BIN)
+            .env("PASEO_HOME", self.root.join("paseo"))
+            .env("AGENTCTL_PASEO_BIN", BIN)
+            .env(
+                "AGENTCTL_FAKE_PASEO_OUT",
+                self.root.join("paseo-reload.txt"),
+            )
             .env_remove("XDG_CONFIG_HOME")
             .stdin(std::process::Stdio::null());
         for (k, v) in &self.extra {
@@ -1043,4 +1049,208 @@ fn failed_login_saves_nothing_and_cleans_up() {
         assert!(!stale.exists(), "stale login home swept");
         assert!(fresh.exists(), "recent login home left alone");
     }
+}
+
+// ---------- Paseo ----------
+
+impl Env {
+    fn paseo_cfg(&self) -> PathBuf {
+        self.root.join("paseo/config.json")
+    }
+    fn with_paseo(&self) {
+        fs::create_dir_all(self.root.join("paseo")).unwrap();
+        write(
+            &self.paseo_cfg(),
+            &json!({"version": 1, "daemon": {"listen": "127.0.0.1:6767"},
+                    "agents": {"providers": {"mine": {"extends": "claude", "label": "Mine"}}}}),
+        );
+    }
+    fn providers(&self) -> serde_json::Map<String, Value> {
+        read(&self.paseo_cfg())["agents"]["providers"]
+            .as_object()
+            .unwrap()
+            .clone()
+    }
+    fn reloaded(&self) -> bool {
+        fs::read_to_string(self.root.join("paseo-reload.txt")).is_ok_and(|s| s == "daemon reload")
+    }
+}
+
+#[test]
+fn paseo_absent_is_left_alone() {
+    let e = Env::new();
+    codex_login(&e, "alice", "r-alice", "pro");
+    let out = e.ok(&["codex", "save", "work"]);
+    assert!(!out.contains("Paseo"), "{out}");
+    assert!(!e.root.join("paseo").exists());
+    assert!(e.fails(&["paseo", "sync"]).contains("Paseo not found"));
+}
+
+#[test]
+fn paseo_sync_entries_follow_accounts() {
+    let e = Env::new();
+    e.with_paseo();
+    claude_login(&e, "alice", "r-alice");
+    let out = e.ok(&["claude", "save", "work"]);
+    assert!(
+        out.contains("Paseo providers: 1 added (Paseo reloaded)"),
+        "{out}"
+    );
+    assert!(e.reloaded());
+    let id = e.id_of("work");
+    let pid = format!("agentctl-claude-{id}");
+    let p = e.providers();
+    assert_eq!(p["mine"]["label"], "Mine", "user entries preserved");
+    assert_eq!(p[&pid]["extends"], "claude");
+    assert_eq!(p[&pid]["label"], "Claude · work");
+    let profile = e.store().join("profiles").join(id.to_string());
+    assert_eq!(
+        Path::new(p[&pid]["env"]["CLAUDE_CONFIG_DIR"].as_str().unwrap()),
+        profile
+    );
+    // the profile home is ready to use directly
+    assert_eq!(
+        read(&profile.join(".credentials.json"))["claudeAiOauth"]["refreshToken"],
+        "r-alice"
+    );
+    assert_eq!(
+        read(&profile.join(".claude.json"))["oauthAccount"]["emailAddress"],
+        "alice@example.com"
+    );
+    assert_eq!(read(&e.paseo_cfg())["daemon"]["listen"], "127.0.0.1:6767");
+
+    // user tweaks in Paseo survive; rename keeps the id and updates the label
+    let mut cfg = read(&e.paseo_cfg());
+    cfg["agents"]["providers"][&pid]["order"] = json!(3);
+    write(&e.paseo_cfg(), &cfg);
+    let out = e.ok(&["claude", "rename", "work", "job"]);
+    assert!(out.contains("1 updated"), "{out}");
+    let p = e.providers();
+    assert_eq!(p[&pid]["label"], "Claude · job");
+    assert_eq!(p[&pid]["order"], 3);
+
+    // pi account entry uses PI_CODING_AGENT_DIR and names the provider
+    pi_set(&e, "anthropic", anthropic_entry("acc-A", "ref-A"));
+    e.ok(&["pi", "save", "airez"]);
+    let pi_id = format!("agentctl-pi-{}", e.id_of("airez"));
+    let p = e.providers();
+    assert_eq!(p[&pi_id]["label"], "pi · airez (anthropic)");
+    assert!(p[&pi_id]["env"]["PI_CODING_AGENT_DIR"].is_string());
+
+    // remove drops the entry
+    let out = e.ok(&["claude", "remove", "job", "--yes"]);
+    assert!(out.contains("1 removed"), "{out}");
+    assert!(!e.providers().contains_key(&pid));
+
+    // off removes everything agentctl added and disables auto sync
+    let out = e.ok(&["paseo", "off"]);
+    assert!(out.contains("Removed 1"), "{out}");
+    assert_eq!(e.providers().keys().collect::<Vec<_>>(), ["mine"]);
+    pi_set(&e, "anthropic", anthropic_entry("acc-B", "ref-B"));
+    e.ok(&["pi", "save", "other"]);
+    assert_eq!(e.providers().len(), 1, "no auto sync while off");
+    assert!(e.ok(&["paseo", "status"]).contains("off"));
+    // sync turns it back on
+    let out = e.ok(&["paseo", "sync"]);
+    assert!(out.contains("2 added"), "{out}");
+    assert_eq!(e.providers().len(), 3);
+    assert!(
+        e.ok(&["paseo", "status"])
+            .contains("pi · other (anthropic)")
+    );
+}
+
+#[test]
+fn paseo_auto_sync_after_login() {
+    let e = Env::new();
+    e.with_paseo();
+    let (out, _) = e.login_ok("codex", "bob", &["codex", "login", "home"]);
+    assert!(out.contains("Paseo providers: 1 added"), "{out}");
+    let pid = format!("agentctl-codex-{}", e.id_of("home"));
+    assert_eq!(e.providers()[&pid]["label"], "Codex · home");
+    assert!(
+        e.providers()[&pid]["description"]
+            .as_str()
+            .unwrap()
+            .contains("bob@example.com")
+    );
+}
+
+/// A tool running in a profile home (as Paseo does) refreshes its token while agentctl is not
+/// running; the next agentctl command must carry that refresh over instead of reusing the stale
+/// saved copy.
+#[test]
+fn profile_refresh_outside_agentctl_is_not_lost() {
+    let e = Env::new();
+    e.with_paseo();
+    claude_login(&e, "alice", "r-alice");
+    e.ok(&["claude", "save", "work"]);
+    claude_login(&e, "bob", "r-bob");
+    e.ok(&["claude", "save", "home"]);
+    let profile = e.store().join("profiles").join(e.id_of("work").to_string());
+
+    // "Paseo" runs claude for 'work' directly in the profile home and it refreshes.
+    let o = Command::new(BIN)
+        .args(["__probe", "claude", "--rotate", "-paseo"])
+        .env("CLAUDE_CONFIG_DIR", &profile)
+        .env("AGENTCTL_CLAUDE_STORE", "file")
+        .output()
+        .unwrap();
+    assert!(o.status.success());
+    assert_eq!(
+        read(&profile.join(".credentials.json"))["claudeAiOauth"]["refreshToken"],
+        "r-alice-paseo"
+    );
+    assert_eq!(
+        e.secret("work")["claudeAiOauth"]["refreshToken"],
+        "r-alice",
+        "store not updated yet"
+    );
+
+    // switching to 'work' must use the refreshed token, not the stale saved one
+    e.ok(&["claude", "switch", "work"]);
+    assert_eq!(
+        read(&e.claude().join(".credentials.json"))["claudeAiOauth"]["refreshToken"],
+        "r-alice-paseo"
+    );
+    assert_eq!(
+        e.secret("work")["claudeAiOauth"]["refreshToken"],
+        "r-alice-paseo"
+    );
+
+    // and a refresh in the default login flows back into the profile on the next sync
+    claude_login(&e, "alice", "r-alice-default");
+    let mut creds = read(&e.claude().join(".credentials.json"));
+    creds["claudeAiOauth"]["expiresAt"] = json!(5000);
+    write(&e.claude().join(".credentials.json"), &creds);
+    e.ok(&["paseo", "sync"]);
+    assert_eq!(
+        read(&profile.join(".credentials.json"))["claudeAiOauth"]["refreshToken"],
+        "r-alice-default"
+    );
+}
+
+#[test]
+fn profile_refresh_of_active_account_reaches_default_login() {
+    let e = Env::new();
+    e.with_paseo();
+    codex_login(&e, "alice", "r-alice", "pro");
+    e.ok(&["codex", "save", "work"]); // active and synced to Paseo
+    let profile = e.store().join("profiles").join(e.id_of("work").to_string());
+    let o = Command::new(BIN)
+        .args(["__probe", "codex", "--rotate", "-p"])
+        .env("CODEX_HOME", &profile)
+        .output()
+        .unwrap();
+    assert!(o.status.success());
+    e.ok(&["paseo", "sync"]);
+    assert_eq!(e.secret("work")["tokens"]["refresh_token"], "r-alice-p");
+    assert_eq!(
+        read(&e.codex().join("auth.json"))["tokens"]["refresh_token"],
+        "r-alice-p"
+    );
+    let backups: Vec<_> = fs::read_dir(e.store().join("backups/paseo"))
+        .unwrap()
+        .collect();
+    assert_eq!(backups.len(), 1, "Paseo config backed up once");
 }

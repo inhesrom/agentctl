@@ -3,12 +3,11 @@
 //! holds its credential; the user's settings/skills/agents/sessions are linked in from the
 //! default home. Credentials refreshed during the session are written back afterwards.
 
-use crate::fsutil::{self, LinkKind, exists_no_follow, link_entry, read_json, write_json};
+use crate::fsutil::{self, LinkKind, exists_no_follow, link_entry};
 use crate::ops::inspect_live;
 use crate::store::Store;
-use crate::tools::{self, Homes, Tool, fingerprint, no_backup};
+use crate::tools::{Homes, Tool};
 use anyhow::{Context, Result, bail};
-use serde_json::{Map, Value};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -215,36 +214,7 @@ pub fn exec(
     }
 
     let profile = store.profile_dir(acct.id);
-    fsutil::ensure_private_dir(&profile)?;
-    let ph = homes.with_home(tool, &profile);
-    link_shared(tool, homes.home_of(tool), &profile)?;
-    let secret = store.read_secret(acct.id)?;
-
-    // Seed the profile with this account's credential.
-    let mut seeded_pi: Map<String, Value> = Map::new();
-    match tool {
-        Tool::Claude => {
-            // Start from the user's global config (projects, MCP servers, onboarding state);
-            // write_live then swaps in this account's oauthAccount.
-            let g = read_json(&homes.claude_json)?.unwrap_or_else(|| Value::Object(Map::new()));
-            write_json(&ph.claude_json, &g, true)?;
-            tools::write_live(&ph, &slot, &secret, &mut no_backup)?;
-        }
-        Tool::Codex => tools::write_live(&ph, &slot, &secret, &mut no_backup)?,
-        Tool::Pi => {
-            let provider = slot
-                .provider
-                .clone()
-                .context("pi account without provider")?;
-            let mut doc = tools::pi::read_doc(&homes)?;
-            doc.insert(provider, secret.clone());
-            seeded_pi = doc.clone();
-            tools::pi::write_doc(&ph, doc)?;
-        }
-    }
-    let seeded_fp = tools::read_live(&ph, &slot)?
-        .map(|v| fingerprint(&v))
-        .context("could not seed the profile credential")?;
+    crate::profile::prepare(&mut store, &homes, &acct)?;
     store.save()?;
     drop(store);
 
@@ -261,71 +231,9 @@ pub fn exec(
         );
         return Ok(code);
     }
-    if let Some(after) = tools::read_live(&ph, &slot)?
-        && fingerprint(&after) != seeded_fp
-    {
-        let meta = tools::identify(&slot, &after, true);
-        match (&meta.identity, &acct.meta.identity) {
-            (Some(now), Some(saved)) if now != saved => eprintln!(
-                "warning: the session logged into a different account ({}); saved account '{}' was \
-                 not changed",
-                meta.email.as_deref().unwrap_or("unknown"),
-                acct.name
-            ),
-            _ => {
-                let fp = fingerprint(&after);
-                store.update_secret(acct.id, &after, &meta)?;
-                store.observe(&fp, &meta);
-            }
-        }
-    }
-    if tool == Tool::Pi {
-        merge_pi_others(
-            &mut store,
-            &homes,
-            &ph,
-            slot.provider.as_deref().unwrap_or(""),
-            &seeded_pi,
-        )?;
-    }
+    crate::profile::reconcile_existing(&mut store, &homes, acct.id)?;
     store.save()?;
     Ok(code)
-}
-
-/// Other pi providers in the profile were copies of the default login. If the session refreshed
-/// one of them, carry the new token back to the default auth.json — but only when the default
-/// entry is unchanged since seeding (compare-and-swap), so nothing newer is clobbered.
-fn merge_pi_others(
-    store: &mut Store,
-    homes: &Homes,
-    ph: &Homes,
-    own: &str,
-    seeded: &Map<String, Value>,
-) -> Result<()> {
-    let profile_doc = tools::pi::read_doc(ph)?;
-    let mut live = tools::pi::read_doc(homes)?;
-    let mut changed = false;
-    for (k, v) in profile_doc {
-        if k == own || seeded.get(&k) == Some(&v) {
-            continue;
-        }
-        if live.get(&k) == seeded.get(&k) {
-            live.insert(k, v);
-            changed = true;
-        } else {
-            eprintln!(
-                "warning: pi/{k} changed both in the session and in the default login; kept the default"
-            );
-        }
-    }
-    if changed {
-        let path = tools::pi::auth_path(homes);
-        if let Some(raw) = fsutil::read_bytes(&path)? {
-            store.backup_once(Tool::Pi, &path.display().to_string(), &raw)?;
-        }
-        tools::pi::write_doc(homes, live)?;
-    }
-    Ok(())
 }
 
 #[cfg(test)]

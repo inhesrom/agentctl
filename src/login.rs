@@ -224,6 +224,7 @@ pub fn login(tool: Tool, name: &str, opts: LoginOpts) -> Result<i32> {
         );
         println!("It is the active {slot} login, so that was refreshed too.");
     }
+    crate::paseo::auto(&mut store, &native);
     store.save()?;
     drop(store);
     drop(temp);

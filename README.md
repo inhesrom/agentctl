@@ -88,6 +88,7 @@ Already logged in? `agentctl <tool> save <name>` saves the current login as-is.
 | `agentctl <tool> remove <account> [--yes]` (`rm`) | Delete a saved account. The live login is not touched. |
 | `agentctl status` / `agentctl list` | Every tool at once. |
 | `--json` on `list` / `status` | Machine-readable output for scripts and status bars. |
+| `agentctl paseo sync\|status\|off` | Show saved accounts as providers in Paseo (see below). |
 | `agentctl update [--check]` | Update agentctl itself. |
 
 ### pi
@@ -118,11 +119,35 @@ way.
   - Your default settings, `CLAUDE.md`/`AGENTS.md`, skills, agents, plugins and session history are linked in. On Windows without symlink rights, directories become junctions and files become copies.
   - The account's own credential is stored there.
 - **Your default login is not touched.** You can run sessions for different accounts at the same time.
-- **After the session exits:** any token the tool refreshed during the session is saved back to the account.
+- **After the session exits:** any token the tool refreshed during the session is saved back to the account. Profile homes can also be used without agentctl (Paseo does this); the next agentctl command notices which copy changed and carries the newer token over, so neither copy goes stale.
 - **Shared pi providers:** if a pi session refreshed one of your other providers, that token is carried back into your default `auth.json`, but only if the default entry hasn't changed in the meantime.
 - **Already-active account:** if the account is already the active login, `exec` just runs the tool normally.
 
 Pass flags to the tool after `--`, e.g. `agentctl claude exec work -- --resume`.
+
+### Paseo
+
+If [Paseo](https://paseo.sh) is installed (`~/.paseo/config.json`, or `$PASEO_HOME`), each
+saved account shows up as its own provider in Paseo's agent launcher, e.g. `Claude · work` or
+`pi · airez (anthropic)`. Pick the account when you start an agent; your default login is not
+involved.
+
+```sh
+agentctl paseo sync     # add/refresh one Paseo provider per saved account
+agentctl paseo status   # what agentctl added
+agentctl paseo off      # remove them all and stop syncing
+```
+
+After the first `sync`, `login`, `save`, `rename` and `remove` keep Paseo up to date on their
+own, and agentctl runs `paseo daemon reload` so the change appears immediately. Each provider is
+an `agents.providers.agentctl-<tool>-<id>` entry that extends the built-in provider and points
+`CLAUDE_CONFIG_DIR` / `CODEX_HOME` / `PI_CODING_AGENT_DIR` at the account's profile home.
+agentctl never touches other entries, keeps fields you add to its entries (models, order…), and
+backs up `config.json` before its first edit. Set `AGENTCTL_PASEO=0` to never touch Paseo.
+
+Avoid running the same account in your default login and in a Paseo agent at the same time:
+both copies refresh the same single-use refresh token, so one of them can be logged out until
+the next agentctl command reconciles them.
 
 ## How it works
 
@@ -180,6 +205,9 @@ tmp/                short-lived homes for `login`, removed when sign-in ends
 |---|---|
 | `AGENTCTL_HOME` | Store location |
 | `AGENTCTL_OFFLINE=1` | No network lookups for account identity |
+| `PASEO_HOME` | Paseo's home (default `~/.paseo`) |
+| `AGENTCTL_PASEO=0` | Never update Paseo automatically |
+| `AGENTCTL_PASEO_BIN` | `paseo` CLI used for `paseo daemon reload` (default: PATH or the desktop app's bundled copy) |
 | `AGENTCTL_CLAUDE_STORE=file` | On macOS, use `.credentials.json` instead of the Keychain |
 | `AGENTCTL_CLAUDE_BIN`, `AGENTCTL_CODEX_BIN`, `AGENTCTL_PI_BIN` | Executable that `exec` runs |
 | `NO_COLOR` / `CLICOLOR_FORCE` | Disable / force colored output (colors are off automatically when piped) |

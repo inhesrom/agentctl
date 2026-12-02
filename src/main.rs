@@ -5,7 +5,9 @@ mod jwt;
 mod keychain;
 mod login;
 mod ops;
+mod paseo;
 mod paths;
+mod profile;
 mod render;
 mod store;
 mod tools;
@@ -54,6 +56,11 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// Show saved accounts as providers in Paseo's agent launcher
+    Paseo {
+        #[command(subcommand)]
+        cmd: PaseoCmd,
+    },
     /// Update agentctl to the latest GitHub release
     Update {
         /// Only report whether an update is available
@@ -78,6 +85,16 @@ enum Cmd {
         #[arg(long, default_value_t = 0)]
         exit: i32,
     },
+}
+
+#[derive(Subcommand)]
+enum PaseoCmd {
+    /// Add/refresh one Paseo provider per saved account (also re-enables automatic sync)
+    Sync,
+    /// Show the agentctl providers in Paseo and whether automatic sync is on
+    Status,
+    /// Remove all agentctl providers from Paseo and stop syncing automatically
+    Off,
 }
 
 #[derive(Subcommand)]
@@ -200,6 +217,31 @@ fn run_tool(tool: Tool, cmd: ToolCmd) -> Result<i32> {
     Ok(0)
 }
 
+fn run_paseo(cmd: PaseoCmd) -> Result<()> {
+    let mut store = store::Store::open()?;
+    match cmd {
+        PaseoCmd::Sync => {
+            if !paseo::detected() {
+                anyhow::bail!(
+                    "Paseo not found ({} does not exist; set PASEO_HOME if it lives elsewhere)",
+                    paseo::home()?.join("config.json").display()
+                );
+            }
+            store.state.paseo_auto = None;
+            let r = paseo::sync(&mut store, &tools::Homes::native()?)?;
+            store.save()?;
+            println!("{}", paseo::describe(&r));
+        }
+        PaseoCmd::Status => paseo::status(&store)?,
+        PaseoCmd::Off => {
+            let n = paseo::off(&mut store)?;
+            store.save()?;
+            println!("Removed {n} agentctl provider(s) from Paseo; automatic sync is off.");
+        }
+    }
+    Ok(())
+}
+
 fn probe(
     tool: &str,
     provider: Option<String>,
@@ -245,6 +287,14 @@ fn main() {
         .skip(1)
         .map(|a| a.to_string_lossy().into_owned())
         .collect();
+    if let (Some("daemon"), Some(out)) = (
+        argv.first().map(String::as_str),
+        std::env::var_os("AGENTCTL_FAKE_PASEO_OUT"),
+    ) {
+        // Stand-in for `paseo daemon reload` in tests.
+        let _ = std::fs::write(out, argv.join(" "));
+        std::process::exit(0);
+    }
     if let Some(code) = login::fake_harness(&argv) {
         std::process::exit(code);
     }
@@ -255,6 +305,7 @@ fn main() {
         Cmd::Pi { cmd } => run_tool(Tool::Pi, cmd),
         Cmd::Status { json } => ops::status(None, json).map(|_| 0),
         Cmd::List { json } => ops::list(None, None, json).map(|_| 0),
+        Cmd::Paseo { cmd } => run_paseo(cmd).map(|_| 0),
         Cmd::Update { check, force } => update::update(check, force).map(|_| 0),
         Cmd::Probe {
             tool,
