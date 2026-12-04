@@ -220,6 +220,21 @@ pub fn short_hash(s: &str) -> String {
     d.iter().take(6).map(|b| format!("{b:02x}")).collect()
 }
 
+/// When a credential expires (ms since epoch); later means more recently refreshed.
+pub fn freshness(tool: Tool, v: &Value) -> Option<i64> {
+    let num = |p: &str| v.pointer(p).and_then(Value::as_i64);
+    match tool {
+        Tool::Claude => num("/claudeAiOauth/expiresAt"),
+        Tool::Pi => num("/expires"),
+        Tool::Codex => ["/tokens/access_token", "/tokens/id_token"]
+            .iter()
+            .find_map(|p| {
+                let c = crate::jwt::claims(v.pointer(p)?.as_str()?)?;
+                c.get("exp")?.as_i64().map(|s| s * 1000)
+            }),
+    }
+}
+
 /// Return a copy of `v` whose refresh token (wherever the tool keeps it) has `suffix` appended.
 /// Used by the hidden test harness to simulate a tool rotating its token.
 pub fn rotate_refresh(tool: Tool, v: &Value, suffix: &str) -> Value {
@@ -231,6 +246,17 @@ pub fn rotate_refresh(tool: Tool, v: &Value, suffix: &str) -> Value {
     };
     if let Some(Value::String(s)) = slot {
         s.push_str(suffix);
+    }
+    // A refresh also moves the expiry forward.
+    let expiry = match tool {
+        Tool::Claude => v.pointer_mut("/claudeAiOauth/expiresAt"),
+        Tool::Pi => v.pointer_mut("/expires"),
+        Tool::Codex => None,
+    };
+    if let Some(e) = expiry
+        && let Some(n) = e.as_i64()
+    {
+        *e = Value::from(n + 1000);
     }
     v
 }

@@ -187,7 +187,7 @@ fn save_slot(homes: &Homes, tool: Tool, provider: Option<String>) -> Result<Slot
     }
 }
 
-fn describe(meta: &Meta) -> String {
+pub fn describe(meta: &Meta) -> String {
     let mut parts = vec![];
     if let Some(e) = &meta.email {
         parts.push(e.clone());
@@ -202,7 +202,7 @@ fn describe(meta: &Meta) -> String {
     }
 }
 
-fn label(a: &Account) -> String {
+pub fn label(a: &Account) -> String {
     format!("'{}' (id {}, {})", a.name, a.id, describe(&a.meta))
 }
 
@@ -223,6 +223,7 @@ pub fn save(tool: Tool, name: &str, provider: Option<String>, force: bool) -> Re
                 fingerprint: info.fp.clone(),
             },
         );
+        crate::paseo::auto(&mut store, &homes);
         store.save()?;
         let a = store.get(id).expect("matched account exists");
         if a.name == name {
@@ -261,6 +262,7 @@ pub fn save(tool: Tool, name: &str, provider: Option<String>, force: bool) -> Re
             fingerprint: info.fp.clone(),
         },
     );
+    crate::paseo::auto(&mut store, &homes);
     store.save()?;
     let a = store.get(id).expect("just saved");
     println!("Saved {slot} account {}", label(a));
@@ -334,6 +336,8 @@ pub fn switch(tool: Tool, target: &str, provider: Option<String>) -> Result<()> 
         }
     }
 
+    // A Paseo/exec session may have refreshed this account inside its profile home.
+    crate::profile::reconcile_existing(&mut store, &homes, acct.id)?;
     let secret = store.read_secret(acct.id)?;
     tools::write_live(&homes, &slot, &secret, &mut |loc, bytes| {
         store.backup_once(tool, loc, bytes)
@@ -380,6 +384,7 @@ pub fn remove(tool: Tool, target: &str, yes: bool) -> Result<()> {
         let _ = crate::keychain::delete(&crate::keychain::service_name(Some(profile.as_os_str())));
     }
     store.remove(acct.id)?;
+    crate::paseo::auto(&mut store, &Homes::native()?);
     store.save()?;
     println!("Removed {tool} account '{}'", acct.name);
     Ok(())
@@ -398,6 +403,7 @@ pub fn rename(tool: Tool, from: &str, to: &str) -> Result<()> {
         );
     }
     store.get_mut(acct.id).expect("exists").name = to.to_string();
+    crate::paseo::auto(&mut store, &Homes::native()?);
     store.save()?;
     println!(
         "Renamed {tool} account {} '{}' -> '{to}'",

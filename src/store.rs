@@ -30,6 +30,10 @@ pub struct Account {
     pub fingerprint: String,
     pub created: u64,
     pub updated: u64,
+    /// Fingerprints both the profile home and the store/default login had at the last sync,
+    /// keyed by `self` (the account's credential) or `pi:<provider>` (other pi providers).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub sync: BTreeMap<String, String>,
 }
 
 impl Account {
@@ -66,6 +70,12 @@ pub struct State {
     /// Native locations already backed up once.
     #[serde(default)]
     pub backed_up: Vec<String>,
+    /// Paseo provider ids agentctl created in Paseo's config.json.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paseo_managed: Vec<String>,
+    /// `Some(false)` after `agentctl paseo off`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paseo_auto: Option<bool>,
 }
 
 impl Default for State {
@@ -77,6 +87,8 @@ impl Default for State {
             observed: vec![],
             last: BTreeMap::new(),
             backed_up: vec![],
+            paseo_managed: vec![],
+            paseo_auto: None,
         }
     }
 }
@@ -258,6 +270,7 @@ impl Store {
             fingerprint: crate::tools::fingerprint(secret),
             created: now,
             updated: now,
+            sync: BTreeMap::new(),
         });
         Ok(id)
     }
@@ -321,16 +334,30 @@ impl Store {
 
     /// Back up a native location the first time agentctl overwrites it.
     pub fn backup_once(&mut self, tool: Tool, location: &str, contents: &[u8]) -> Result<()> {
+        self.backup_once_in(tool.name(), location, contents)
+    }
+
+    /// Like `backup_once`, into `backups/<category>/`.
+    pub fn backup_once_in(
+        &mut self,
+        category: &str,
+        location: &str,
+        contents: &[u8],
+    ) -> Result<()> {
         if self.state.backed_up.iter().any(|l| l == location) {
             return Ok(());
         }
-        self.backup_always(tool, location, contents)?;
+        self.backup_in(category, location, contents)?;
         self.state.backed_up.push(location.to_string());
         Ok(())
     }
 
     pub fn backup_always(&self, tool: Tool, location: &str, contents: &[u8]) -> Result<PathBuf> {
-        let dir = self.root.join("backups").join(tool.name());
+        self.backup_in(tool.name(), location, contents)
+    }
+
+    fn backup_in(&self, category: &str, location: &str, contents: &[u8]) -> Result<PathBuf> {
+        let dir = self.root.join("backups").join(category);
         ensure_private_dir(&dir)?;
         let mut name = format!("{}.{}.bak", sanitize(location), now_secs());
         let mut n = 1;

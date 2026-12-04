@@ -55,21 +55,22 @@ To build from source instead: `cargo install --git https://github.com/inhesrom/a
 
 ## Quick start
 
-agentctl never logs in for you. You log in with each tool as usual, then save the login:
+Sign in to each account with `agentctl <tool> login <name>`. This runs the tool's own sign-in
+(`claude auth login`, `codex login`, `pi auth login`) in a temporary home and saves the result,
+so the account you're currently logged in to stays logged in:
 
 ```sh
-claude            # /login with your work account
-agentctl claude save work
+agentctl claude login work
+agentctl claude login personal
+agentctl codex login side --headless          # device code, no browser on this machine
+agentctl pi login claude-b --provider anthropic
 
-claude            # /login with your personal account
-agentctl claude save personal
-
-agentctl claude list               # ● marks the active login
+agentctl list                      # ● marks the active login
 agentctl claude switch work        # or by id: agentctl claude switch 1
 agentctl status                    # active login of every tool
 ```
 
-Codex works the same way (`codex login`, then `agentctl codex save <name>`).
+Already logged in? `agentctl <tool> save <name>` saves the current login as-is.
 
 ## Commands
 
@@ -77,6 +78,7 @@ Codex works the same way (`codex login`, then `agentctl codex save <name>`).
 
 | Command | What it does |
 |---|---|
+| `agentctl <tool> login <name> [--switch] [--headless] [-- args…]` | Sign in to another account with the tool's own login and save it. The current login is untouched unless you pass `--switch`. Signing in again to a saved account refreshes it. Arguments after `--` go to the native login, e.g. `-- --sso` for Claude. |
 | `agentctl <tool> save <name> [--force]` | Save the current login under a name. Saving the same account again updates the saved copy instead of creating a duplicate. |
 | `agentctl <tool> list` (`ls`) | List saved accounts with email and plan. `●` marks the active one; `○ not saved` shows a live login you haven't saved yet. |
 | `agentctl <tool> switch <account>` (`use`) | Make a saved account the active login. |
@@ -86,6 +88,7 @@ Codex works the same way (`codex login`, then `agentctl codex save <name>`).
 | `agentctl <tool> remove <account> [--yes]` (`rm`) | Delete a saved account. The live login is not touched. |
 | `agentctl status` / `agentctl list` | Every tool at once. |
 | `--json` on `list` / `status` | Machine-readable output for scripts and status bars. |
+| `agentctl paseo sync\|status\|off` | Show saved accounts as providers in Paseo (see below). |
 | `agentctl update [--check]` | Update agentctl itself. |
 
 ### pi
@@ -95,17 +98,15 @@ pi account is one provider entry in that file (for example `anthropic` or `opena
 Switching replaces only that entry; your other providers are not touched.
 
 ```sh
-pi                                                  # /login → Anthropic (account A)
-agentctl pi save claude-a --provider anthropic
-pi                                                  # /login → Anthropic (account B)
-agentctl pi save claude-b --provider anthropic
-agentctl pi save gpt-work --provider openai-codex
+agentctl pi login claude-a --provider anthropic     # account A
+agentctl pi login claude-b --provider anthropic     # account B
+agentctl pi login gpt-work --provider openai-codex
 agentctl pi list --provider anthropic
 agentctl pi switch claude-a                         # only the anthropic entry changes
 ```
 
-`--provider` is only needed when `save` would be ambiguous, i.e. pi is logged in to more
-than one provider.
+`login` always needs `--provider`. `save` only needs it when pi is logged in to more than one
+provider.
 
 ### exec: one session on another account
 
@@ -118,11 +119,35 @@ way.
   - Your default settings, `CLAUDE.md`/`AGENTS.md`, skills, agents, plugins and session history are linked in. On Windows without symlink rights, directories become junctions and files become copies.
   - The account's own credential is stored there.
 - **Your default login is not touched.** You can run sessions for different accounts at the same time.
-- **After the session exits:** any token the tool refreshed during the session is saved back to the account.
+- **After the session exits:** any token the tool refreshed during the session is saved back to the account. Profile homes can also be used without agentctl (Paseo does this); the next agentctl command notices which copy changed and carries the newer token over, so neither copy goes stale.
 - **Shared pi providers:** if a pi session refreshed one of your other providers, that token is carried back into your default `auth.json`, but only if the default entry hasn't changed in the meantime.
 - **Already-active account:** if the account is already the active login, `exec` just runs the tool normally.
 
 Pass flags to the tool after `--`, e.g. `agentctl claude exec work -- --resume`.
+
+### Paseo
+
+If [Paseo](https://paseo.sh) is installed (`~/.paseo/config.json`, or `$PASEO_HOME`), each
+saved account shows up as its own provider in Paseo's agent launcher, e.g. `Claude · work` or
+`pi · airez (anthropic)`. Pick the account when you start an agent; your default login is not
+involved.
+
+```sh
+agentctl paseo sync     # add/refresh one Paseo provider per saved account
+agentctl paseo status   # what agentctl added
+agentctl paseo off      # remove them all and stop syncing
+```
+
+After the first `sync`, `login`, `save`, `rename` and `remove` keep Paseo up to date on their
+own, and agentctl runs `paseo daemon reload` so the change appears immediately. Each provider is
+an `agents.providers.agentctl-<tool>-<id>` entry that extends the built-in provider and points
+`CLAUDE_CONFIG_DIR` / `CODEX_HOME` / `PI_CODING_AGENT_DIR` at the account's profile home.
+agentctl never touches other entries, keeps fields you add to its entries (models, order…), and
+backs up `config.json` before its first edit. Set `AGENTCTL_PASEO=0` to never touch Paseo.
+
+Avoid running the same account in your default login and in a Paseo agent at the same time:
+both copies refresh the same single-use refresh token, so one of them can be logged out until
+the next agentctl command reconciles them.
 
 ## How it works
 
@@ -152,6 +177,7 @@ state.json          account names, emails, plans; no secrets
 secrets/<id>.json   saved credentials
 backups/<tool>/     native files as they were before agentctl first overwrote them
 profiles/<id>/      exec homes
+tmp/                short-lived homes for `login`, removed when sign-in ends
 ```
 
 - **Plaintext on disk.** Saved credentials are plaintext OAuth tokens, protected only by file
@@ -179,6 +205,9 @@ profiles/<id>/      exec homes
 |---|---|
 | `AGENTCTL_HOME` | Store location |
 | `AGENTCTL_OFFLINE=1` | No network lookups for account identity |
+| `PASEO_HOME` | Paseo's home (default `~/.paseo`) |
+| `AGENTCTL_PASEO=0` | Never update Paseo automatically |
+| `AGENTCTL_PASEO_BIN` | `paseo` CLI used for `paseo daemon reload` (default: PATH or the desktop app's bundled copy) |
 | `AGENTCTL_CLAUDE_STORE=file` | On macOS, use `.credentials.json` instead of the Keychain |
 | `AGENTCTL_CLAUDE_BIN`, `AGENTCTL_CODEX_BIN`, `AGENTCTL_PI_BIN` | Executable that `exec` runs |
 | `NO_COLOR` / `CLICOLOR_FORCE` | Disable / force colored output (colors are off automatically when piped) |
