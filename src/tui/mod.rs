@@ -22,6 +22,7 @@ pub fn header() -> Header {
         version: env!("CARGO_PKG_VERSION").into(),
         store_root: crate::paths::store_root().unwrap_or_default(),
         offline: crate::paths::offline(),
+        no_color: std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty()),
     }
 }
 

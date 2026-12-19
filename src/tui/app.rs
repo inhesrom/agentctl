@@ -21,6 +21,8 @@ pub struct Header {
     pub version: String,
     pub store_root: PathBuf,
     pub offline: bool,
+    /// `NO_COLOR` is set: no colours, only bold/dim/reverse.
+    pub no_color: bool,
 }
 
 /// Work the event loop must perform (possibly slow, touching the store).
@@ -294,38 +296,129 @@ pub struct LoginCheck {
     pub warning: Option<String>,
 }
 
-/// One key binding, for the footer and the help overlay.
+/// When the footer offers a key (the help overlay always lists every key).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Show {
+    /// Always.
+    Always,
+    /// When a saved account is selected.
+    Account,
+    /// When an unsaved live login is selected.
+    Unsaved,
+    /// Only in the help overlay.
+    HelpOnly,
+}
+
+/// One key binding of the main screen.
 pub struct Binding {
     pub keys: &'static str,
     pub action: &'static str,
-    /// Also shown in the footer (the help overlay shows all).
-    pub footer: bool,
+    /// The equivalent command line, shown in the help overlay.
+    pub cli: &'static str,
+    /// The CLI commands this key covers, e.g. `<tool> switch` (checked by the parity test).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub covers: &'static [&'static str],
+    pub show: Show,
 }
 
-const fn bind(keys: &'static str, action: &'static str, footer: bool) -> Binding {
+const fn bind(
+    keys: &'static str,
+    action: &'static str,
+    cli: &'static str,
+    covers: &'static [&'static str],
+    show: Show,
+) -> Binding {
     Binding {
         keys,
         action,
-        footer,
+        cli,
+        covers,
+        show,
     }
 }
 
 pub const BINDINGS: &[Binding] = &[
-    bind("↑↓", "move", false),
-    bind("⏎", "switch", true),
-    bind("a", "save", true),
-    bind("e", "rename", true),
-    bind("d", "remove", true),
-    bind("x", "run", true),
-    bind("n", "new login", true),
-    bind("p", "Paseo", true),
-    bind("u", "update", true),
-    bind("tab 1-4", "tool tab", false),
-    bind("f", "pi provider filter", false),
-    bind("r", "refresh", true),
-    bind("[ ]", "scroll messages", false),
-    bind("?", "help", true),
-    bind("q", "quit", true),
+    bind(
+        "⏎",
+        "switch",
+        "agentctl <tool> switch <account>",
+        &["<tool> switch"],
+        Show::Account,
+    ),
+    bind(
+        "x",
+        "run",
+        "agentctl <tool> exec <account> [-- args]",
+        &["<tool> exec"],
+        Show::Account,
+    ),
+    bind(
+        "e",
+        "rename",
+        "agentctl <tool> rename <account> <new-name>",
+        &["<tool> rename"],
+        Show::Account,
+    ),
+    bind(
+        "d",
+        "remove",
+        "agentctl <tool> remove <account> --yes",
+        &["<tool> remove"],
+        Show::Account,
+    ),
+    bind(
+        "a",
+        "save",
+        "agentctl <tool> save <name> [-p <provider>] [--force]",
+        &["<tool> save"],
+        Show::Unsaved,
+    ),
+    bind(
+        "n",
+        "new login",
+        "agentctl <tool> login <name> [-p] [--headless] [--switch] [--force]",
+        &["<tool> login"],
+        Show::Always,
+    ),
+    bind(
+        "p",
+        "Paseo",
+        "agentctl paseo status | sync | off",
+        &["paseo status", "paseo sync", "paseo off"],
+        Show::Always,
+    ),
+    bind(
+        "u",
+        "update",
+        "agentctl update [--check] [--force]",
+        &["update"],
+        Show::Always,
+    ),
+    bind(
+        "r",
+        "refresh",
+        "agentctl list · agentctl status",
+        &["list", "status", "<tool> list", "<tool> status"],
+        Show::HelpOnly,
+    ),
+    bind(
+        "tab 1-4",
+        "tool tab",
+        "agentctl <tool> list",
+        &[],
+        Show::HelpOnly,
+    ),
+    bind(
+        "f",
+        "pi provider",
+        "agentctl pi list -p <provider>",
+        &[],
+        Show::HelpOnly,
+    ),
+    bind("↑↓ jk", "move", "", &[], Show::HelpOnly),
+    bind("[ ]", "scroll messages", "", &[], Show::HelpOnly),
+    bind("?", "help", "", &[], Show::Always),
+    bind("q esc", "quit", "", &[], Show::Always),
 ];
 
 /// Which tools the account list shows.

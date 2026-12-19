@@ -37,7 +37,7 @@ pub fn plan_label(raw: &str) -> String {
 }
 
 /// Org names worth showing: skip Claude's auto-created personal org.
-fn shown_org(meta: &Meta) -> Option<&str> {
+pub fn shown_org(meta: &Meta) -> Option<&str> {
     meta.org
         .as_deref()
         .filter(|o| !o.ends_with("'s Organization") && !o.ends_with("’s Organization"))

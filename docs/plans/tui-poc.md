@@ -1,5 +1,8 @@
 # agentctl TUI — POC plan
 
+> **Status:** implemented as T1–T10, one commit per task. Where the build differs from or adds
+> to the plan, see "Implementation notes" at the end.
+
 `agentctl tui` opens a full-screen terminal UI that can do everything the CLI does: view, switch, save,
 rename, remove, run (`exec`), sign in (`login`), Paseo sync/status/off and self-update.
 
@@ -303,3 +306,35 @@ any order or in parallel.
 Mouse support, themes, JSON output, editing raw credentials, multi-select or batch actions, and
 CI-driven end-to-end tests through a pseudo-terminal. Correctness of the real behaviour stays
 covered by `tests/cli.rs`.
+
+## 6. Implementation notes
+
+These are the places where the build differs from the plan above, or adds to it.
+
+- **Sink conversion (T3).** T3 also converted `profile::{prepare, reconcile_existing}`,
+  `exec::link_shared` and `paseo::{auto, sync}`, because they are on the switch/sync path and
+  print warnings. `inspect_live`'s `writeback: bool` became `Option<&mut dyn Sink>`, since only
+  a writeback can ask a question. A question the TUI did not anticipate gets the CLI's
+  non-interactive answer ("no") and is reported in the message area.
+- **CLI output unchanged.** Every refactor was checked by comparing the old and new binaries'
+  output (stdout and stderr, with and without colour):
+  - `list`/`status` (text and JSON) on empty, mixed and logged-out stores;
+  - save, switch, rename, remove (including the interactive `[y/N]`), exec, login, and
+    `paseo status/sync/off`, including its error cases;
+  - `update` against a local mock release server.
+
+  `tests/cli.rs` is unchanged.
+- **exec/login (T6/T7).** After the child exits, agentctl prints the operation's messages and
+  waits for Enter, so the tool's last output stays readable. `Op::suspends()` marks the ops that
+  need the terminal. Resuming creates a new ratatui `Terminal` rather than calling
+  `Terminal::clear`, which blocks waiting for the terminal to report the cursor position.
+- **Paseo (T8).** `paseo sync`/`off` moved from `main.rs` into `paseo::{sync_cmd, off_cmd}`
+  so the CLI and TUI share them. The header shows the Paseo state.
+- **Update (T9).** `update::{check, install}`. After an install the TUI asks you to restart,
+  because the running process is still the old binary.
+- **Parity test (T10).** It also covers every option of every command. Each one must either map
+  to a TUI control or be explicitly excused (`--json`).
+- **Small terminals (T10).** Below 90 columns the details pane is hidden. Below 20 rows the
+  message area shrinks to one line. Below 50×12 agentctl asks for a bigger window.
+- **Extra keys.** `[`/`]` scroll the message area; `g`/`G` jump to the top/bottom; `p` and
+  `u` also close their own panels.

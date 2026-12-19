@@ -1,11 +1,12 @@
 //! Rendering. Pure function of `App`; tested against ratatui's `TestBackend`.
 
 use super::app::{
-    App, BINDINGS, Confirm, Modal, MsgKind, Panel, Prompt, RowKind, RowView, TABS, UpdateState,
+    App, BINDINGS, Confirm, Modal, MsgKind, Panel, Prompt, RowKind, RowView, Show, TABS,
+    UpdateState,
 };
 use super::form::{Field, LoginForm};
 use super::input::Input;
-use crate::render::{State, UNVERIFIED_NOTE, not_logged_in_hint, plan_label};
+use crate::render::{State, UNVERIFIED_NOTE, not_logged_in_hint, plan_label, shown_org};
 use crate::tools::{ALL_TOOLS, Meta, Tool};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Flex, Layout, Rect};
@@ -23,23 +24,64 @@ pub fn tilde(p: &std::path::Path) -> String {
     p.display().to_string()
 }
 
+/// Smallest usable screen.
+pub const MIN_WIDTH: u16 = 50;
+pub const MIN_HEIGHT: u16 = 12;
+/// Narrower than this, the details pane is left out.
+pub const DETAILS_MIN_WIDTH: u16 = 90;
+
 pub fn draw(f: &mut Frame, app: &App) {
+    let area = f.area();
+    if area.width < MIN_WIDTH || area.height < MIN_HEIGHT {
+        f.render_widget(
+            Paragraph::new(format!(
+                "agentctl needs at least {MIN_WIDTH}×{MIN_HEIGHT} (this is {}×{}). Resize, or press q to quit.",
+                area.width, area.height
+            ))
+            .wrap(Wrap { trim: true }),
+            area,
+        );
+    } else {
+        draw_screen(f, app);
+    }
+    if app.header.no_color {
+        monochrome(f.buffer_mut());
+    }
+}
+
+/// `NO_COLOR`: keep bold/dim/reverse, drop colours.
+fn monochrome(buf: &mut ratatui::buffer::Buffer) {
+    for cell in buf.content.iter_mut() {
+        cell.fg = Color::Reset;
+        cell.bg = Color::Reset;
+    }
+}
+
+fn draw_screen(f: &mut Frame, app: &App) {
+    let area = f.area();
+    // Short screens get a one-line message area.
+    let message_lines = if area.height < 20 { 1 } else { 4 };
     let [header, tabs, body, messages, footer] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Length(1),
         Constraint::Min(0),
-        Constraint::Length(MESSAGE_LINES + 2),
+        Constraint::Length(message_lines + 2),
         Constraint::Length(1),
     ])
-    .areas(f.area());
+    .areas(area);
     f.render_widget(header_line(app), header);
     f.render_widget(tabs_line(app), tabs);
-    let [list, details] =
-        Layout::horizontal([Constraint::Percentage(62), Constraint::Percentage(38)]).areas(body);
-    draw_accounts(f, app, list);
-    draw_details(f, app, details);
+    if area.width >= DETAILS_MIN_WIDTH {
+        let [list, details] =
+            Layout::horizontal([Constraint::Percentage(62), Constraint::Percentage(38)])
+                .areas(body);
+        draw_accounts(f, app, list);
+        draw_details(f, app, details);
+    } else {
+        draw_accounts(f, app, body);
+    }
     draw_messages(f, app, messages);
-    f.render_widget(footer_line(app), footer);
+    f.render_widget(footer_line(app, footer.width), footer);
     match app.panel {
         Some(Panel::Paseo) => draw_paseo(f, app),
         Some(Panel::Update) => draw_update(f, app),
@@ -52,9 +94,6 @@ pub fn draw(f: &mut Frame, app: &App) {
         draw_help(f);
     }
 }
-
-/// Text lines of the message area (without its border).
-const MESSAGE_LINES: u16 = 4;
 
 fn msg_style(kind: MsgKind) -> Style {
     match kind {
@@ -422,14 +461,45 @@ fn tabs_line(app: &App) -> Tabs<'static> {
         .padding(" ", " ")
 }
 
-fn footer_line(app: &App) -> Line<'static> {
+/// Keys the footer offers right now: what applies to the selected row first, then the rest.
+pub fn footer_keys(app: &App) -> Vec<(&'static str, &'static str)> {
+    if app.panel.is_some() {
+        return vec![("esc", "close"), ("?", "help")];
+    }
+    let row = app.selected_row().map(|r| r.kind);
+    let applies = |show: Show| match show {
+        Show::Always => true,
+        Show::Account => matches!(row, Some(RowKind::Account(..))),
+        Show::Unsaved => matches!(row, Some(RowKind::Unsaved(_))),
+        Show::HelpOnly => false,
+    };
+    BINDINGS
+        .iter()
+        .filter(|b| applies(b.show))
+        .map(|b| (b.keys.split(' ').next().unwrap_or(b.keys), b.action))
+        .collect()
+}
+
+fn footer_line(app: &App, width: u16) -> Line<'static> {
     if let Some(b) = app.busy {
         return Line::from(format!(" {b}")).fg(Color::Yellow).bold();
     }
+    let keys = footer_keys(app);
+    // Drop keys from the middle until it fits; `?` and `q` (last) always stay.
+    let (mut head, tail) = keys.split_at(keys.len().saturating_sub(2));
+    let len = |ks: &[(&str, &str)]| -> usize {
+        ks.iter()
+            .map(|(k, a)| k.chars().count() + a.chars().count() + 3)
+            .sum::<usize>()
+            + 1
+    };
+    while !head.is_empty() && len(head) + len(tail) > width as usize {
+        head = &head[..head.len() - 1];
+    }
     let mut spans = vec![Span::raw(" ")];
-    for b in BINDINGS.iter().filter(|b| b.footer) {
-        spans.push(Span::raw(b.keys).bold());
-        spans.push(Span::raw(format!(" {}  ", b.action)).dim());
+    for (k, a) in head.iter().chain(tail) {
+        spans.push(Span::raw(k.to_string()).bold());
+        spans.push(Span::raw(format!(" {a}  ")).dim());
     }
     Line::from(spans)
 }
@@ -461,7 +531,11 @@ fn cells(r: &RowView) -> [Span<'static>; 5] {
                 },
                 Span::raw(a.meta.email.clone().unwrap_or_default()),
                 Span::raw(plan_of(&a.meta)).fg(Color::Cyan),
-                Span::raw(format!("#{}", a.id)).dim(),
+                Span::raw(match shown_org(&a.meta) {
+                    Some(o) => format!("#{}  {o}", a.id),
+                    None => format!("#{}", a.id),
+                })
+                .dim(),
             ]
         }
         RowKind::Unsaved(meta) => [
@@ -665,14 +739,21 @@ fn draw_help(f: &mut Frame) {
         .iter()
         .map(|b| {
             Line::from(vec![
-                Span::raw(format!(" {:<9}", b.keys)).bold(),
-                b.action.into(),
+                Span::raw(format!(" {:<8}", b.keys)).bold(),
+                Span::raw(format!("{:<16}", b.action)),
+                Span::raw(b.cli).dim(),
             ])
         })
         .collect();
     lines.push(Line::default());
+    lines.push(
+        Line::from(
+            " The right column is the equivalent command line; every action runs the same code.",
+        )
+        .dim(),
+    );
     lines.push(Line::from(" Press any key to close.").dim());
-    let area = centered(f.area(), 60, lines.len() as u16 + 2);
+    let area = centered(f.area(), 96, lines.len() as u16 + 2);
     f.render_widget(Clear, area);
     f.render_widget(
         Paragraph::new(lines).block(Block::bordered().title(" Keys ")),
@@ -711,6 +792,7 @@ pub(crate) mod tests {
             version: "9.9.9".into(),
             store_root: "/tmp/store".into(),
             offline: true,
+            no_color: false,
         })
     }
 
@@ -722,7 +804,7 @@ pub(crate) mod tests {
 
     #[test]
     fn header_and_footer() {
-        let s = render(&app(), 120, 10);
+        let s = render(&app(), 120, 14);
         let lines: Vec<&str> = s.lines().collect();
         assert!(lines[0].contains("agentctl v9.9.9"), "{s}");
         assert!(lines[0].contains("store /tmp/store"), "{s}");
@@ -731,15 +813,15 @@ pub(crate) mod tests {
             lines[1].contains("1 All") && lines[1].contains("4 pi"),
             "{s}"
         );
-        assert!(lines[9].contains("? help"), "{s}");
-        assert!(lines[9].contains("q quit"), "{s}");
+        assert!(lines[13].contains("? help"), "{s}");
+        assert!(lines[13].contains("q quit"), "{s}");
     }
 
     #[test]
     fn busy_replaces_footer() {
         let mut a = app();
         a.busy = Some("Loading accounts…");
-        let s = render(&a, 100, 10);
+        let s = render(&a, 100, 14);
         assert!(
             s.lines().last().unwrap().contains("Loading accounts…"),
             "{s}"
@@ -962,6 +1044,115 @@ pub(crate) mod tests {
         b.update = Err("GET https://api.github.com/…: timeout".into());
         a.perform(Op::UpdateCheck, &mut b);
         assert!(render(&a, 120, 30).contains("error: GET https://api.github.com/…: timeout"));
+    }
+
+    fn footer(app: &App, w: u16) -> String {
+        render(app, w, 30).lines().last().unwrap().to_string()
+    }
+
+    #[test]
+    fn footer_follows_the_selected_row() {
+        let (mut a, _) = loaded();
+        let f = footer(&a, 140); // 'work', a saved account
+        assert!(f.contains("⏎ switch") && f.contains("x run") && f.contains("d remove"));
+        assert!(!f.contains("a save"), "{f}");
+        a.on_key(code(KeyCode::End)); // unsaved pi/zai
+        let f = footer(&a, 140);
+        assert!(f.contains("a save") && f.contains("n new login"), "{f}");
+        assert!(!f.contains("switch") && !f.contains("remove"), "{f}");
+        a.on_key(key('k'));
+        a.on_key(key('k'));
+        a.on_key(key('k')); // codex: not logged in
+        let f = footer(&a, 140);
+        assert!(f.contains("n new login") && !f.contains("a save") && !f.contains("switch"));
+        a.on_key(key('p'));
+        let f = footer(&a, 140);
+        assert!(f.contains("esc close") && f.contains("? help"), "{f}");
+        a.on_key(code(KeyCode::Esc));
+        // narrow: optional keys go, help and quit stay
+        let f = footer(&a, 50);
+        assert!(f.contains("? help") && f.contains("q quit"), "{f}");
+        assert!(f.chars().count() <= 50);
+    }
+
+    #[test]
+    fn help_lists_cli_equivalents() {
+        let mut a = app();
+        a.on_key(key('?'));
+        let s = render(&a, 120, 30);
+        for cli in [
+            "agentctl <tool> switch <account>",
+            "agentctl <tool> exec <account> [-- args]",
+            "agentctl <tool> save <name> [-p <provider>] [--force]",
+            "agentctl paseo status | sync | off",
+            "agentctl update [--check] [--force]",
+            "agentctl pi list -p <provider>",
+        ] {
+            assert!(s.contains(cli), "{cli} missing:\n{s}");
+        }
+    }
+
+    #[test]
+    fn small_terminal_60x15() {
+        let (mut a, _) = loaded();
+        a.say(MsgKind::Info, "older");
+        a.say(MsgKind::Info, "newest message");
+        let s = render(&a, 60, 15);
+        assert!(!s.contains("Details"), "details pane left out:\n{s}");
+        assert!(s.contains("Accounts") && s.contains("work"), "{s}");
+        assert!(s.contains("newest message") && !s.contains("older"), "{s}");
+        let last = s.lines().last().unwrap();
+        assert!(last.contains("? help") && last.contains("q quit"), "{s}");
+        // the selected row is still on screen when it is far down
+        a.on_key(code(KeyCode::End));
+        assert!(render(&a, 60, 15).contains("not saved"));
+        // modals fit too
+        a.on_key(key('n'));
+        assert!(render(&a, 60, 15).contains("Sign in"));
+    }
+
+    #[test]
+    fn large_terminal_120x40() {
+        let (a, _) = loaded();
+        let s = render(&a, 120, 40);
+        assert!(s.contains("Details") && s.contains("active login"), "{s}");
+        for name in [
+            "work",
+            "personal",
+            "not logged in",
+            "gpt",
+            "claude-a",
+            "not saved",
+        ] {
+            assert!(s.contains(name), "{name} missing:\n{s}");
+        }
+        assert!(s.contains("Messages"));
+        assert_eq!(s.lines().count(), 40);
+    }
+
+    #[test]
+    fn too_small_says_so() {
+        let s = render(&app(), 40, 10);
+        assert!(s.contains("needs at least 50×12"), "{s}");
+    }
+
+    /// Colours of every cell after a draw.
+    fn colors(app: &App) -> Vec<Color> {
+        let mut t = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        t.draw(|f| draw(f, app)).unwrap();
+        let buf = t.backend().buffer().clone();
+        buf.content.iter().flat_map(|c| [c.fg, c.bg]).collect()
+    }
+
+    #[test]
+    fn no_color_keeps_text_and_drops_colours() {
+        let (mut a, _) = loaded();
+        a.say(MsgKind::Error, "error: x");
+        assert!(colors(&a).contains(&Color::Green), "colour by default");
+        let plain = render(&a, 120, 30);
+        a.header.no_color = true;
+        assert!(colors(&a).iter().all(|c| *c == Color::Reset));
+        assert_eq!(render(&a, 120, 30), plain, "same text");
     }
 
     #[test]
