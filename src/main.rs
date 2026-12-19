@@ -11,6 +11,8 @@ mod profile;
 mod render;
 mod store;
 mod tools;
+#[cfg(feature = "tui")]
+mod tui;
 mod update;
 
 use anyhow::Result;
@@ -61,6 +63,9 @@ enum Cmd {
         #[command(subcommand)]
         cmd: PaseoCmd,
     },
+    /// Open the full-screen terminal UI
+    #[cfg(feature = "tui")]
+    Tui,
     /// Update agentctl to the latest GitHub release
     Update {
         /// Only report whether an update is available
@@ -306,6 +311,8 @@ fn main() {
         Cmd::Status { json } => ops::status(None, json).map(|_| 0),
         Cmd::List { json } => ops::list(None, None, json).map(|_| 0),
         Cmd::Paseo { cmd } => run_paseo(cmd).map(|_| 0),
+        #[cfg(feature = "tui")]
+        Cmd::Tui => tui::run(),
         Cmd::Update { check, force } => update::update(check, force).map(|_| 0),
         Cmd::Probe {
             tool,

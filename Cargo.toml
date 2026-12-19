@@ -26,6 +26,12 @@ tar = { version = "0.4.46", default-features = false }
 zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
 anstream = "1.0.0"
 anstyle = "1.0.14"
+ratatui = { version = "0.30.2", default-features = false, features = ["crossterm", "layout-cache"], optional = true }
+
+[features]
+default = ["tui"]
+# `agentctl tui`: full-screen terminal UI
+tui = ["dep:ratatui"]
 
 [dev-dependencies]
 tempfile = "3.27.0"
