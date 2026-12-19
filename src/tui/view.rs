@@ -1,6 +1,6 @@
 //! Rendering. Pure function of `App`; tested against ratatui's `TestBackend`.
 
-use super::app::{App, BINDINGS, Confirm, Modal, MsgKind, Prompt, RowKind, RowView, TABS};
+use super::app::{App, BINDINGS, Confirm, Modal, MsgKind, Panel, Prompt, RowKind, RowView, TABS};
 use super::form::{Field, LoginForm};
 use super::input::Input;
 use crate::render::{State, UNVERIFIED_NOTE, not_logged_in_hint, plan_label};
@@ -38,6 +38,9 @@ pub fn draw(f: &mut Frame, app: &App) {
     draw_details(f, app, details);
     draw_messages(f, app, messages);
     f.render_widget(footer_line(app), footer);
+    if app.panel == Some(Panel::Paseo) {
+        draw_paseo(f, app);
+    }
     if let Some(m) = &app.modal {
         draw_modal(f, app, m);
     }
@@ -286,8 +289,81 @@ fn header_line(app: &App) -> Line<'static> {
         Span::raw(format!("store {}", tilde(&h.store_root))),
         sep(),
         Span::raw(if h.offline { "offline" } else { "online" }),
+        sep(),
+        Span::raw(format!("Paseo {}", paseo_state(app))),
     ])
     .style(Style::new().add_modifier(Modifier::REVERSED))
+}
+
+/// Short Paseo state for the header.
+fn paseo_state(app: &App) -> &'static str {
+    match &app.paseo {
+        None => "?",
+        Some(i) if !i.detected => "not installed",
+        Some(i) if i.env_off => "off (AGENTCTL_PASEO=0)",
+        Some(i) if !i.auto => "sync off",
+        Some(_) => "sync on",
+    }
+}
+
+fn draw_paseo(f: &mut Frame, app: &App) {
+    let mut lines = vec![];
+    match &app.paseo {
+        None => lines.push(Line::from("Loading…").dim()),
+        Some(i) => {
+            lines.push(field("config", tilde(&i.config)));
+            if !i.detected {
+                lines.push(Line::default());
+                lines.push(
+                    Line::from(format!(
+                        "Paseo not detected ({} not found). Set PASEO_HOME if it lives \
+                         elsewhere.",
+                        tilde(&i.config)
+                    ))
+                    .fg(Color::Yellow),
+                );
+            } else {
+                lines.push(if i.env_off {
+                    field("auto-sync", "off: AGENTCTL_PASEO=0 is set").fg(Color::Yellow)
+                } else if i.auto {
+                    field("auto-sync", "on — login/save/rename/remove update Paseo")
+                } else {
+                    field("auto-sync", "off (s turns it back on)").fg(Color::Yellow)
+                });
+                lines.push(Line::default());
+                if let Some(e) = &i.error {
+                    lines.push(Line::from(format!("error: {e}")).fg(Color::Red));
+                } else if i.providers.is_empty() {
+                    lines.push(
+                        Line::from("No agentctl providers in Paseo yet (s to add them).").dim(),
+                    );
+                } else {
+                    lines.push(Line::from("Providers in Paseo's launcher:").bold());
+                    for (id, label) in &i.providers {
+                        lines.push(Line::from(vec![
+                            Span::raw(format!("  {id:<22} ")).dim(),
+                            match label {
+                                Some(l) => Span::raw(l.clone()),
+                                None => Span::raw("(missing — s to sync)").fg(Color::Yellow),
+                            },
+                        ]));
+                    }
+                }
+            }
+        }
+    }
+    lines.push(Line::default());
+    lines.push(
+        Line::from("Each saved account can appear as its own provider in Paseo's agent launcher.")
+            .dim(),
+    );
+    lines.push(key_hint(&[
+        ("s", "sync"),
+        ("o", "off"),
+        ("r", "reload"),
+        ("esc", "close"),
+    ]));
+    draw_box(f, " Paseo ", lines, Color::Magenta);
 }
 
 fn tabs_line(app: &App) -> Tabs<'static> {
@@ -409,7 +485,7 @@ fn draw_accounts(f: &mut Frame, app: &App, area: Rect) {
 
 fn field(name: &str, value: impl Into<String>) -> Line<'static> {
     Line::from(vec![
-        Span::raw(format!("{name:<9}")).dim(),
+        Span::raw(format!("{name:<10}")).dim(),
         Span::raw(value.into()),
     ])
 }
@@ -786,6 +862,39 @@ pub(crate) mod tests {
         assert!(s.contains("[ ] No browser on this machine"), "{s}");
         assert!(s.contains("already exists"), "{s}");
         assert!(s.contains("⏎ sign in"), "{s}");
+    }
+
+    #[test]
+    fn paseo_panel_and_header_state() {
+        let (mut a, mut b) = loaded();
+        assert!(
+            render(&a, 140, 30)
+                .lines()
+                .next()
+                .unwrap()
+                .contains("Paseo sync on")
+        );
+        a.on_key(key('p'));
+        let s = render(&a, 140, 30);
+        assert!(s.contains(" Paseo "), "{s}");
+        assert!(
+            s.contains("agentctl-claude-1") && s.contains("Claude · work"),
+            "{s}"
+        );
+        assert!(
+            s.contains("agentctl-pi-4") && s.contains("(missing — s to sync)"),
+            "{s}"
+        );
+        assert!(s.contains("s sync") && s.contains("o off"), "{s}");
+
+        b.paseo.detected = false;
+        a.perform(crate::tui::app::Op::Refresh, &mut b);
+        let s = render(&a, 140, 30);
+        assert!(s.contains("Paseo not detected"), "{s}");
+        assert!(
+            s.lines().next().unwrap().contains("Paseo not installed"),
+            "{s}"
+        );
     }
 
     #[test]

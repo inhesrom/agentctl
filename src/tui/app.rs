@@ -6,6 +6,7 @@ use super::backend::Backend;
 use super::form::{FormKey, LoginForm};
 use super::input::Input;
 use crate::ops::label;
+use crate::paseo::PaseoInfo;
 use crate::render::{Group, Live, Row, Snapshot, State};
 use crate::store::Account;
 use crate::tools::{Meta, Slot, Tool};
@@ -60,6 +61,8 @@ pub enum Op {
         args: Vec<String>,
         answer: Option<bool>,
     },
+    PaseoSync,
+    PaseoOff,
     /// Sign in to a new account with the tool's own login, on the user's terminal.
     Login {
         tool: Tool,
@@ -91,6 +94,8 @@ impl Op {
             Op::Remove { .. } => "Removing…",
             Op::Exec { .. } => "Running…",
             Op::Login { .. } => "Signing in…",
+            Op::PaseoSync => "Updating Paseo providers…",
+            Op::PaseoOff => "Removing Paseo providers…",
         }
     }
 
@@ -133,6 +138,8 @@ impl Op {
     pub fn command(&self) -> Option<String> {
         match self {
             Op::Refresh => None,
+            Op::PaseoSync => Some("agentctl paseo sync".into()),
+            Op::PaseoOff => Some("agentctl paseo off".into()),
             Op::Switch { tool, name, .. } => Some(format!("agentctl {tool} switch {name}")),
             Op::Save {
                 slot, name, force, ..
@@ -246,6 +253,13 @@ pub enum Modal {
     Login(LoginForm),
 }
 
+/// A full panel over the account list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Panel {
+    /// `agentctl paseo status|sync|off`
+    Paseo,
+}
+
 /// Problems with a login form: `error` blocks submitting, `warning` is advice.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LoginCheck {
@@ -277,6 +291,7 @@ pub const BINDINGS: &[Binding] = &[
     bind("d", "remove", true),
     bind("x", "run", true),
     bind("n", "new login", true),
+    bind("p", "Paseo", true),
     bind("tab 1-4", "tool tab", false),
     bind("f", "pi provider filter", false),
     bind("r", "refresh", true),
@@ -373,6 +388,9 @@ pub struct App {
     /// How many messages at the end of `log` are scrolled out of view.
     pub log_scroll: usize,
     pub modal: Option<Modal>,
+    pub panel: Option<Panel>,
+    /// Paseo integration state, refreshed with the accounts.
+    pub paseo: Option<PaseoInfo>,
 }
 
 impl App {
@@ -390,6 +408,8 @@ impl App {
             log: vec![],
             log_scroll: 0,
             modal: None,
+            panel: None,
+            paseo: None,
         }
     }
 
@@ -655,6 +675,41 @@ impl App {
             force: form.force,
             args: split_args(&form.args.text()).unwrap_or_default(),
         })
+    }
+
+    fn on_panel_key(&mut self, panel: Panel, key: KeyEvent) -> Option<Op> {
+        match (panel, key.code) {
+            (_, KeyCode::Esc | KeyCode::Char('q')) => self.panel = None,
+            (_, KeyCode::Char('r')) => return Some(Op::Refresh),
+            (_, KeyCode::Char('?')) => self.help = true,
+            (_, KeyCode::Char('[')) => {
+                self.log_scroll = (self.log_scroll + 1).min(self.log.len().saturating_sub(1))
+            }
+            (_, KeyCode::Char(']')) => self.log_scroll = self.log_scroll.saturating_sub(1),
+            (Panel::Paseo, KeyCode::Char('p')) => self.panel = None,
+            (Panel::Paseo, KeyCode::Char('s')) => match &self.paseo {
+                Some(i) if !i.detected => {
+                    let msg = format!(
+                        "Paseo not found ({} does not exist; set PASEO_HOME if it lives \
+                         elsewhere)",
+                        i.config.display()
+                    );
+                    self.say(MsgKind::Error, format!("error: {msg}"));
+                }
+                _ => return Some(Op::PaseoSync),
+            },
+            (Panel::Paseo, KeyCode::Char('o')) => {
+                self.modal = Some(Modal::Confirm(Confirm {
+                    question: "Remove all agentctl providers from Paseo and stop updating Paseo \
+                               automatically? (`s` turns it back on.)"
+                        .into(),
+                    yes: Op::PaseoOff,
+                    no: None,
+                }));
+            }
+            _ => {}
+        }
+        None
     }
 
     /// `d`: remove the selected account after confirmation.
@@ -937,6 +992,9 @@ impl App {
         if self.modal.is_some() {
             return self.on_modal_key(key);
         }
+        if let Some(panel) = self.panel {
+            return self.on_panel_key(panel, key);
+        }
         if self.help {
             // Any key closes help; q still quits.
             self.help = false;
@@ -973,6 +1031,10 @@ impl App {
             KeyCode::Char('d') => self.on_remove(),
             KeyCode::Char('x') => self.on_exec(),
             KeyCode::Char('n') => self.on_login(),
+            KeyCode::Char('p') => {
+                self.panel = Some(Panel::Paseo);
+                return Some(Op::Refresh);
+            }
             KeyCode::Char('[') => {
                 self.log_scroll = (self.log_scroll + 1).min(self.log.len().saturating_sub(1))
             }
@@ -1042,6 +1104,18 @@ impl App {
                 }
                 self.reload(backend);
             }
+            Op::PaseoSync => {
+                let mut sink = Collect::default();
+                let r = backend.paseo_sync(&mut sink);
+                self.finish(sink, None, r);
+                self.reload(backend);
+            }
+            Op::PaseoOff => {
+                let mut sink = Collect::default();
+                let r = backend.paseo_off(&mut sink);
+                self.finish(sink, None, r);
+                self.reload(backend);
+            }
             ref login @ Op::Login { tool, ref name, .. } => {
                 let opts = login.login_opts().expect("login op");
                 let mut sink = Collect::default();
@@ -1079,7 +1153,19 @@ impl App {
     fn reload(&mut self, backend: &mut dyn Backend) {
         match backend.snapshot() {
             Ok(s) => self.set_snapshot(s),
-            Err(e) => self.load_error = Some(format!("{e:#}")),
+            Err(e) => {
+                self.load_error = Some(format!("{e:#}"));
+                return;
+            }
+        }
+        match backend.paseo_info() {
+            Ok(i) => self.paseo = Some(i),
+            Err(e) => {
+                self.paseo = None;
+                if self.panel == Some(Panel::Paseo) {
+                    self.say(MsgKind::Error, format!("error: {e:#}"));
+                }
+            }
         }
     }
 }
@@ -1940,6 +2026,107 @@ pub(crate) mod tests {
         app.on_key(key('n'));
         type_text(&mut app, "brand-new");
         assert_eq!(app.login_check(form(&app)), LoginCheck::default());
+    }
+
+    #[test]
+    fn paseo_panel_opens_refreshes_and_closes() {
+        let (mut app, mut b) = loaded();
+        assert!(
+            app.paseo.as_ref().unwrap().detected,
+            "loaded with the accounts"
+        );
+        assert_eq!(app.on_key(key('p')), Some(Op::Refresh));
+        assert_eq!(app.panel, Some(Panel::Paseo));
+        app.perform(Op::Refresh, &mut b);
+        // account keys do nothing while the panel is open
+        assert_eq!(app.on_key(key('d')), None);
+        assert!(app.modal.is_none());
+        assert_eq!(app.on_key(key('r')), Some(Op::Refresh));
+        app.on_key(code(KeyCode::Esc));
+        assert_eq!(app.panel, None);
+        assert!(!app.quit, "esc closes the panel, not the app");
+        app.on_key(key('p'));
+        app.on_key(key('p'));
+        assert_eq!(app.panel, None, "p toggles");
+    }
+
+    #[test]
+    fn paseo_sync_runs_and_logs() {
+        let (mut app, mut b) = loaded();
+        app.on_key(key('p'));
+        let op = app.on_key(key('s')).expect("sync");
+        assert_eq!(op, Op::PaseoSync);
+        b.say = vec![(
+            Level::Info,
+            "Paseo providers: 2 added (Paseo reloaded)".into(),
+        )];
+        app.perform(op, &mut b);
+        assert_eq!(b.calls[1], "paseo sync");
+        assert_eq!(
+            log_of(&app),
+            [
+                (MsgKind::Command, "› agentctl paseo sync".into()),
+                (
+                    MsgKind::Info,
+                    "Paseo providers: 2 added (Paseo reloaded)".into()
+                ),
+            ]
+        );
+        assert_eq!(app.panel, Some(Panel::Paseo), "panel stays open");
+    }
+
+    #[test]
+    fn paseo_off_asks_first() {
+        let (mut app, mut b) = loaded();
+        app.on_key(key('p'));
+        assert_eq!(app.on_key(key('o')), None);
+        let Some(Modal::Confirm(c)) = &app.modal else {
+            panic!("confirm expected")
+        };
+        assert!(
+            c.question
+                .starts_with("Remove all agentctl providers from Paseo")
+        );
+        assert_eq!(app.on_key(key('n')), None, "n cancels");
+        assert!(app.modal.is_none());
+        assert_eq!(app.panel, Some(Panel::Paseo));
+        assert_eq!(b.calls, ["snapshot"]);
+
+        app.on_key(key('o'));
+        let op = app.on_key(key('y')).expect("off");
+        assert_eq!(op, Op::PaseoOff);
+        b.paseo.auto = false;
+        b.paseo.providers.clear();
+        app.perform(op, &mut b);
+        assert_eq!(b.calls[1], "paseo off");
+        assert_eq!(app.log[0].text, "› agentctl paseo off");
+        assert!(!app.paseo.as_ref().unwrap().auto, "state refreshed");
+    }
+
+    #[test]
+    fn paseo_not_detected_refuses_sync() {
+        let mut b = Fake {
+            snap: sample(),
+            ..Fake::default()
+        };
+        b.paseo.detected = false;
+        b.paseo.providers.clear();
+        let mut app = App::new(Header::default());
+        app.perform(Op::Refresh, &mut b);
+        app.on_key(key('p'));
+        assert_eq!(app.on_key(key('s')), None, "nothing to sync with");
+        assert_eq!(
+            log_of(&app),
+            [(
+                MsgKind::Error,
+                "error: Paseo not found (/h/.paseo/config.json does not exist; set PASEO_HOME \
+                 if it lives elsewhere)"
+                    .into()
+            )]
+        );
+        // off still works (it also turns automatic sync off), after asking
+        app.on_key(key('o'));
+        assert_eq!(app.on_key(key('y')), Some(Op::PaseoOff));
     }
 
     #[test]

@@ -2,6 +2,7 @@
 //! functions as the CLI; tests use a fake.
 
 use crate::login::LoginOpts;
+use crate::paseo::PaseoInfo;
 use crate::render::{self, Snapshot};
 use crate::store::Store;
 use crate::tools::{ALL_TOOLS, Homes, Slot, Tool};
@@ -33,6 +34,12 @@ pub trait Backend {
         opts: LoginOpts,
         sink: &mut dyn Sink,
     ) -> Result<i32>;
+    /// `agentctl paseo status`
+    fn paseo_info(&mut self) -> Result<PaseoInfo>;
+    /// `agentctl paseo sync`
+    fn paseo_sync(&mut self, sink: &mut dyn Sink) -> Result<()>;
+    /// `agentctl paseo off`
+    fn paseo_off(&mut self, sink: &mut dyn Sink) -> Result<()>;
 }
 
 pub struct Real;
@@ -77,6 +84,18 @@ impl Backend for Real {
     ) -> Result<i32> {
         crate::login::login(tool, name, opts, sink)
     }
+
+    fn paseo_info(&mut self) -> Result<PaseoInfo> {
+        crate::paseo::info(&Store::open()?)
+    }
+
+    fn paseo_sync(&mut self, sink: &mut dyn Sink) -> Result<()> {
+        crate::paseo::sync_cmd(sink)
+    }
+
+    fn paseo_off(&mut self, sink: &mut dyn Sink) -> Result<()> {
+        crate::paseo::off_cmd(sink)
+    }
 }
 
 #[cfg(test)]
@@ -101,6 +120,23 @@ pub mod fake {
         pub answers: Vec<bool>,
         /// Exit status `exec` reports.
         pub exit: i32,
+        pub paseo: PaseoInfo,
+    }
+
+    impl Default for PaseoInfo {
+        fn default() -> Self {
+            PaseoInfo {
+                config: "/h/.paseo/config.json".into(),
+                detected: true,
+                auto: true,
+                env_off: false,
+                providers: vec![
+                    ("agentctl-claude-1".into(), Some("Claude · work".into())),
+                    ("agentctl-pi-4".into(), None),
+                ],
+                error: None,
+            }
+        }
     }
 
     impl Fake {
@@ -168,6 +204,15 @@ pub mod fake {
         ) -> Result<i32> {
             self.op(format!("login {tool} {name} {opts:?}"), sink)?;
             Ok(0)
+        }
+        fn paseo_info(&mut self) -> Result<PaseoInfo> {
+            Ok(self.paseo.clone())
+        }
+        fn paseo_sync(&mut self, sink: &mut dyn Sink) -> Result<()> {
+            self.op("paseo sync".into(), sink)
+        }
+        fn paseo_off(&mut self, sink: &mut dyn Sink) -> Result<()> {
+            self.op("paseo off".into(), sink)
         }
     }
 

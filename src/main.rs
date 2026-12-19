@@ -225,28 +225,11 @@ fn run_tool(tool: Tool, cmd: ToolCmd) -> Result<i32> {
 }
 
 fn run_paseo(cmd: PaseoCmd) -> Result<()> {
-    let mut store = store::Store::open()?;
     match cmd {
-        PaseoCmd::Sync => {
-            if !paseo::detected() {
-                anyhow::bail!(
-                    "Paseo not found ({} does not exist; set PASEO_HOME if it lives elsewhere)",
-                    paseo::home()?.join("config.json").display()
-                );
-            }
-            store.state.paseo_auto = None;
-            let r = paseo::sync(&mut store, &tools::Homes::native()?, &mut ui::Cli)?;
-            store.save()?;
-            println!("{}", paseo::describe(&r));
-        }
-        PaseoCmd::Status => paseo::status(&store)?,
-        PaseoCmd::Off => {
-            let n = paseo::off(&mut store)?;
-            store.save()?;
-            println!("Removed {n} agentctl provider(s) from Paseo; automatic sync is off.");
-        }
+        PaseoCmd::Sync => paseo::sync_cmd(&mut ui::Cli),
+        PaseoCmd::Status => paseo::status(&store::Store::open()?),
+        PaseoCmd::Off => paseo::off_cmd(&mut ui::Cli),
     }
-    Ok(())
 }
 
 fn probe(
