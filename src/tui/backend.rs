@@ -1,6 +1,7 @@
 //! The TUI's only way to reach the store and the native logins. `Real` calls the same core
 //! functions as the CLI; tests use a fake.
 
+use crate::login::LoginOpts;
 use crate::render::{self, Snapshot};
 use crate::store::Store;
 use crate::tools::{ALL_TOOLS, Homes, Slot, Tool};
@@ -23,6 +24,15 @@ pub trait Backend {
     /// `agentctl <tool> exec <id> -- <args>`: runs the tool on the user's terminal (the caller
     /// has suspended the TUI) and returns its exit status.
     fn exec(&mut self, tool: Tool, id: u32, args: &[String], sink: &mut dyn Sink) -> Result<i32>;
+    /// `agentctl <tool> login <name> …`: runs the tool's own sign-in on the user's terminal (the
+    /// caller has suspended the TUI).
+    fn login(
+        &mut self,
+        tool: Tool,
+        name: &str,
+        opts: LoginOpts,
+        sink: &mut dyn Sink,
+    ) -> Result<i32>;
 }
 
 pub struct Real;
@@ -56,6 +66,16 @@ impl Backend for Real {
     fn exec(&mut self, tool: Tool, id: u32, args: &[String], sink: &mut dyn Sink) -> Result<i32> {
         let args = args.iter().map(Into::into).collect();
         crate::exec::exec(tool, &id.to_string(), None, args, sink)
+    }
+
+    fn login(
+        &mut self,
+        tool: Tool,
+        name: &str,
+        opts: LoginOpts,
+        sink: &mut dyn Sink,
+    ) -> Result<i32> {
+        crate::login::login(tool, name, opts, sink)
     }
 }
 
@@ -138,6 +158,16 @@ pub mod fake {
         ) -> Result<i32> {
             self.op(format!("exec {tool} {id} {args:?}"), sink)?;
             Ok(self.exit)
+        }
+        fn login(
+            &mut self,
+            tool: Tool,
+            name: &str,
+            opts: LoginOpts,
+            sink: &mut dyn Sink,
+        ) -> Result<i32> {
+            self.op(format!("login {tool} {name} {opts:?}"), sink)?;
+            Ok(0)
         }
     }
 

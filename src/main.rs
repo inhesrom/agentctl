@@ -202,6 +202,7 @@ fn run_tool(tool: Tool, cmd: ToolCmd) -> Result<i32> {
                     switch,
                     args,
                 },
+                &mut ui::Cli,
             );
         }
         ToolCmd::Save {

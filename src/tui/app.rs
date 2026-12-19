@@ -3,6 +3,7 @@
 //! access happens here, so everything is unit-testable with a fake backend.
 
 use super::backend::Backend;
+use super::form::{FormKey, LoginForm};
 use super::input::Input;
 use crate::ops::label;
 use crate::render::{Group, Live, Row, Snapshot, State};
@@ -59,6 +60,16 @@ pub enum Op {
         args: Vec<String>,
         answer: Option<bool>,
     },
+    /// Sign in to a new account with the tool's own login, on the user's terminal.
+    Login {
+        tool: Tool,
+        name: String,
+        provider: Option<String>,
+        headless: bool,
+        switch: bool,
+        force: bool,
+        args: Vec<String>,
+    },
 }
 
 /// ` -p <provider>` for pi slots.
@@ -79,6 +90,28 @@ impl Op {
             Op::Rename { .. } => "Renaming…",
             Op::Remove { .. } => "Removing…",
             Op::Exec { .. } => "Running…",
+            Op::Login { .. } => "Signing in…",
+        }
+    }
+
+    /// The options `agentctl <tool> login` gets for this op.
+    pub fn login_opts(&self) -> Option<crate::login::LoginOpts> {
+        match self {
+            Op::Login {
+                provider,
+                headless,
+                switch,
+                force,
+                args,
+                ..
+            } => Some(crate::login::LoginOpts {
+                provider: provider.clone(),
+                force: *force,
+                headless: *headless,
+                switch: *switch,
+                args: args.iter().map(Into::into).collect(),
+            }),
+            _ => None,
         }
     }
 
@@ -88,6 +121,10 @@ impl Op {
         match self {
             Op::Exec { tool, name, .. } => Some(format!(
                 "agentctl: starting {tool} as '{name}'; the agentctl TUI comes back when it exits."
+            )),
+            Op::Login { tool, name, .. } => Some(format!(
+                "agentctl: signing in to a new {tool} account '{name}' with {tool}'s own sign-in. \
+                 Your current login is not affected; the agentctl TUI comes back afterwards."
             )),
             _ => None,
         }
@@ -116,6 +153,33 @@ impl Op {
             } else {
                 format!("agentctl {tool} exec {name} -- {}", shell_words::join(args))
             }),
+            Op::Login {
+                tool,
+                name,
+                provider,
+                headless,
+                switch,
+                force,
+                args,
+            } => {
+                let mut c = format!("agentctl {tool} login {name}");
+                if let Some(p) = provider {
+                    c.push_str(&format!(" -p {p}"));
+                }
+                for (on, flag) in [
+                    (*headless, " --headless"),
+                    (*switch, " --switch"),
+                    (*force, " --force"),
+                ] {
+                    if on {
+                        c.push_str(flag);
+                    }
+                }
+                if !args.is_empty() {
+                    c.push_str(&format!(" -- {}", shell_words::join(args)));
+                }
+                Some(c)
+            }
         }
     }
 }
@@ -179,6 +243,14 @@ pub struct Prompt {
 pub enum Modal {
     Confirm(Confirm),
     Prompt(Prompt),
+    Login(LoginForm),
+}
+
+/// Problems with a login form: `error` blocks submitting, `warning` is advice.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LoginCheck {
+    pub error: Option<String>,
+    pub warning: Option<String>,
 }
 
 /// One key binding, for the footer and the help overlay.
@@ -200,10 +272,11 @@ const fn bind(keys: &'static str, action: &'static str, footer: bool) -> Binding
 pub const BINDINGS: &[Binding] = &[
     bind("↑↓", "move", false),
     bind("⏎", "switch", true),
-    bind("a", "save login", true),
+    bind("a", "save", true),
     bind("e", "rename", true),
     bind("d", "remove", true),
-    bind("x", "run session", true),
+    bind("x", "run", true),
+    bind("n", "new login", true),
     bind("tab 1-4", "tool tab", false),
     bind("f", "pi provider filter", false),
     bind("r", "refresh", true),
@@ -505,6 +578,85 @@ impl App {
         }));
     }
 
+    /// `n`: open the sign-in form for the selected row's tool.
+    fn on_login(&mut self) {
+        let tool = self
+            .selected_row()
+            .map(|r| r.slot.tool)
+            .unwrap_or(match self.tab {
+                Tab::Tool(t) => t,
+                Tab::All => Tool::Claude,
+            });
+        let mut providers = self.pi_providers();
+        if let Some(p) = self.selected_row().and_then(|r| r.slot.provider) {
+            // Prefer the selected row's provider.
+            providers.retain(|x| *x != p);
+            providers.insert(0, p);
+        }
+        self.modal = Some(Modal::Login(LoginForm::new(tool, providers)));
+    }
+
+    /// What stands in the way of submitting `form`, and what the user should know.
+    pub fn login_check(&self, form: &LoginForm) -> LoginCheck {
+        let name = form.name.text();
+        let mut check = LoginCheck::default();
+        let error = if name.is_empty() {
+            Some("Enter a name to save the new account under.".to_string())
+        } else if let Err(e) = crate::store::valid_name(&name) {
+            Some(e.to_string())
+        } else if form.provider().is_some_and(|p| p.is_empty()) {
+            Some("Choose the pi provider to sign in to, e.g. anthropic.".to_string())
+        } else {
+            split_args(&form.args.text()).err()
+        };
+        check.error = error;
+        let existing = self
+            .snap
+            .tools
+            .iter()
+            .flat_map(|t| &t.accounts)
+            .map(|(a, _)| a)
+            .find(|a| a.tool == form.tool && a.name == name);
+        if let Some(a) = existing {
+            if a.provider != form.provider() {
+                check.error.get_or_insert(format!(
+                    "name '{name}' is already used by {} account {}; choose another name",
+                    a.tool,
+                    label(a)
+                ));
+            } else if form.force {
+                check.warning = Some(format!(
+                    "'{name}' ({}) will be replaced by whichever account you sign in to.",
+                    label(a)
+                ));
+            } else {
+                check.warning = Some(format!(
+                    "'{name}' already exists ({}). Signing in to that same account refreshes it; \
+                     to replace it with a different account, tick “Replace”.",
+                    label(a)
+                ));
+            }
+        }
+        check
+    }
+
+    fn submit_login(&mut self, mut form: LoginForm) -> Option<Op> {
+        if let Some(e) = self.login_check(&form).error {
+            form.error = Some(e);
+            self.modal = Some(Modal::Login(form));
+            return None;
+        }
+        Some(Op::Login {
+            tool: form.tool,
+            name: form.name.text(),
+            provider: form.provider(),
+            headless: form.headless,
+            switch: form.switch,
+            force: form.force,
+            args: split_args(&form.args.text()).unwrap_or_default(),
+        })
+    }
+
     /// `d`: remove the selected account after confirmation.
     fn on_remove(&mut self) {
         let Some(a) = self.selected_account("remove") else {
@@ -627,6 +779,14 @@ impl App {
                 KeyCode::Esc | KeyCode::Char('q') => None,
                 _ => {
                     self.modal = Some(Modal::Confirm(c));
+                    None
+                }
+            },
+            Modal::Login(mut form) => match form.on_key(key) {
+                FormKey::Cancel => None,
+                FormKey::Submit => self.submit_login(form),
+                FormKey::Handled => {
+                    self.modal = Some(Modal::Login(form));
                     None
                 }
             },
@@ -812,6 +972,7 @@ impl App {
             KeyCode::Char('e') => self.on_rename(),
             KeyCode::Char('d') => self.on_remove(),
             KeyCode::Char('x') => self.on_exec(),
+            KeyCode::Char('n') => self.on_login(),
             KeyCode::Char('[') => {
                 self.log_scroll = (self.log_scroll + 1).min(self.log.len().saturating_sub(1))
             }
@@ -880,6 +1041,17 @@ impl App {
                     None => {}
                 }
                 self.reload(backend);
+            }
+            ref login @ Op::Login { tool, ref name, .. } => {
+                let opts = login.login_opts().expect("login op");
+                let mut sink = Collect::default();
+                let r = backend.login(tool, name, opts, &mut sink);
+                let ok = r.is_ok();
+                self.finish(sink, None, r.map(|_| ()));
+                self.reload(backend);
+                if ok {
+                    self.select_account(tool, name);
+                }
             }
         }
     }
@@ -1614,6 +1786,160 @@ pub(crate) mod tests {
                 ..
             }
         ));
+    }
+
+    fn form(app: &App) -> &LoginForm {
+        match &app.modal {
+            Some(Modal::Login(f)) => f,
+            m => panic!("login form expected, got {m:?}"),
+        }
+    }
+
+    #[test]
+    fn login_form_opens_for_the_selected_tool() {
+        let (mut app, _) = loaded();
+        select(&mut app, "personal");
+        app.on_key(key('n'));
+        assert_eq!(form(&app).tool, Tool::Claude);
+        app.on_key(code(KeyCode::Esc));
+        assert!(app.modal.is_none(), "esc cancels");
+
+        // on a pi row, the row's provider is suggested first
+        select(&mut app, "claude-a");
+        app.on_key(key('n'));
+        let f = form(&app);
+        assert_eq!(f.tool, Tool::Pi);
+        assert_eq!(f.provider.text(), "anthropic");
+        assert_eq!(f.known_providers, ["anthropic", "openai-codex", "zai"]);
+    }
+
+    #[test]
+    fn login_needs_a_name_and_a_pi_provider() {
+        let (mut app, _) = loaded();
+        select(&mut app, "gpt");
+        app.on_key(key('n'));
+        assert_eq!(app.on_key(code(KeyCode::Enter)), None);
+        assert_eq!(
+            form(&app).error.as_deref(),
+            Some("Enter a name to save the new account under.")
+        );
+        type_text(&mut app, "new");
+        // clear the provider
+        app.on_key(code(KeyCode::Tab));
+        assert_eq!(form(&app).focus, crate::tui::form::Field::Provider);
+        app.on_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        assert_eq!(app.on_key(code(KeyCode::Enter)), None, "refused");
+        assert_eq!(
+            form(&app).error.as_deref(),
+            Some("Choose the pi provider to sign in to, e.g. anthropic.")
+        );
+        type_text(&mut app, "anthropic");
+        let op = app.on_key(code(KeyCode::Enter)).expect("login op");
+        assert!(matches!(&op, Op::Login { provider: Some(p), .. } if p == "anthropic"));
+
+        // a name taken by another pi provider's account is refused like the CLI does
+        app.on_key(key('n'));
+        type_text(&mut app, "gpt");
+        app.on_key(code(KeyCode::Tab));
+        app.on_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        type_text(&mut app, "anthropic");
+        assert_eq!(app.on_key(code(KeyCode::Enter)), None);
+        assert!(
+            form(&app)
+                .error
+                .as_deref()
+                .unwrap()
+                .starts_with("name 'gpt' is already used by pi account 'gpt' (id 3,"),
+            "{:?}",
+            form(&app).error
+        );
+    }
+
+    #[test]
+    fn login_flags_map_to_login_opts() {
+        let (mut app, mut b) = loaded();
+        select(&mut app, "gpt");
+        app.on_key(key('n'));
+        type_text(&mut app, "team");
+        app.on_key(code(KeyCode::Tab)); // provider (openai-codex, from the row)
+        app.on_key(code(KeyCode::Tab)); // headless
+        app.on_key(key(' '));
+        app.on_key(code(KeyCode::Tab)); // switch
+        app.on_key(key(' '));
+        app.on_key(code(KeyCode::Tab)); // force
+        app.on_key(code(KeyCode::Tab)); // args
+        type_text(&mut app, "--sso --org 'a b'");
+        let op = app.on_key(code(KeyCode::Enter)).expect("login op");
+        assert_eq!(
+            op.login_opts().unwrap(),
+            crate::login::LoginOpts {
+                provider: Some("openai-codex".into()),
+                force: false,
+                headless: true,
+                switch: true,
+                args: vec!["--sso".into(), "--org".into(), "a b".into()],
+            }
+        );
+        assert!(
+            op.suspends()
+                .unwrap()
+                .contains("signing in to a new pi account 'team'")
+        );
+        assert_eq!(
+            op.command().unwrap(),
+            "agentctl pi login team -p openai-codex --headless --switch -- --sso --org 'a b'"
+        );
+        b.snap.tools[2].accounts.push((
+            crate::tui::backend::fake::account(8, Tool::Pi, Some("openai-codex"), "team"),
+            State::Active,
+        ));
+        app.perform(op, &mut b);
+        assert!(
+            b.calls[1].starts_with("login pi team LoginOpts {"),
+            "{:?}",
+            b.calls
+        );
+        assert_eq!(names(&app)[app.selected], "team", "new account selected");
+
+        // claude: no provider, force
+        select(&mut app, "work");
+        app.on_key(key('n'));
+        type_text(&mut app, "x");
+        for _ in 0..3 {
+            app.on_key(code(KeyCode::Tab));
+        }
+        app.on_key(key('x'));
+        let op = app.on_key(code(KeyCode::Enter)).unwrap();
+        let opts = op.login_opts().unwrap();
+        assert_eq!(opts.provider, None);
+        assert!(opts.force && !opts.headless && !opts.switch && opts.args.is_empty());
+        assert_eq!(op.command().unwrap(), "agentctl claude login x --force");
+    }
+
+    #[test]
+    fn login_warns_when_the_name_exists() {
+        let (mut app, _) = loaded();
+        select(&mut app, "work");
+        app.on_key(key('n'));
+        type_text(&mut app, "personal");
+        let w = app.login_check(form(&app)).warning.unwrap();
+        assert!(
+            w.starts_with("'personal' already exists ('personal' (id 2,")
+                && w.contains("refreshes it")
+                && w.contains("tick “Replace”"),
+            "{w}"
+        );
+        assert_eq!(app.login_check(form(&app)).error, None, "only a warning");
+        for _ in 0..3 {
+            app.on_key(code(KeyCode::Tab));
+        }
+        app.on_key(key(' ')); // replace
+        let w = app.login_check(form(&app)).warning.unwrap();
+        assert!(w.contains("will be replaced"), "{w}");
+        assert!(app.on_key(code(KeyCode::Enter)).is_some());
+        app.on_key(key('n'));
+        type_text(&mut app, "brand-new");
+        assert_eq!(app.login_check(form(&app)), LoginCheck::default());
     }
 
     #[test]

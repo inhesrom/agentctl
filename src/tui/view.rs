@@ -1,8 +1,10 @@
 //! Rendering. Pure function of `App`; tested against ratatui's `TestBackend`.
 
 use super::app::{App, BINDINGS, Confirm, Modal, MsgKind, Prompt, RowKind, RowView, TABS};
+use super::form::{Field, LoginForm};
+use super::input::Input;
 use crate::render::{State, UNVERIFIED_NOTE, not_logged_in_hint, plan_label};
-use crate::tools::{Meta, Tool};
+use crate::tools::{ALL_TOOLS, Meta, Tool};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Flex, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style, Stylize};
@@ -37,7 +39,7 @@ pub fn draw(f: &mut Frame, app: &App) {
     draw_messages(f, app, messages);
     f.render_widget(footer_line(app), footer);
     if let Some(m) = &app.modal {
-        draw_modal(f, m);
+        draw_modal(f, app, m);
     }
     if app.help {
         draw_help(f);
@@ -97,11 +99,121 @@ fn draw_messages(f: &mut Frame, app: &App, area: Rect) {
     f.render_widget(Paragraph::new(lines).block(block), area);
 }
 
-fn draw_modal(f: &mut Frame, m: &Modal) {
+fn draw_modal(f: &mut Frame, app: &App, m: &Modal) {
     match m {
         Modal::Confirm(c) => draw_confirm(f, c),
         Modal::Prompt(p) => draw_prompt(f, p),
+        Modal::Login(form) => draw_login(f, app, form),
     }
+}
+
+fn input_spans(input: &Input, focused: bool) -> Vec<Span<'static>> {
+    let (before, at, after) = input.split();
+    if focused {
+        vec![
+            Span::raw(before),
+            Span::raw(at).reversed(),
+            Span::raw(after),
+        ]
+    } else {
+        vec![Span::raw(input.text())]
+    }
+}
+
+fn draw_login(f: &mut Frame, app: &App, form: &LoginForm) {
+    let focus = |field: Field| form.focus == field;
+    let label = |field: Field, text: &str| {
+        let s = Span::raw(format!("{text:<11}"));
+        if focus(field) {
+            Span::raw(format!("▸ {}", s.content)).bold().fg(Color::Cyan)
+        } else {
+            Span::raw(format!("  {}", s.content))
+        }
+    };
+    let check = |field: Field, on: bool, text: &str| {
+        let mark = if on { "[x] " } else { "[ ] " };
+        let line = Line::from(vec![
+            Span::raw(if focus(field) { "▸ " } else { "  " }),
+            Span::raw(mark).bold(),
+            Span::raw(text.to_string()),
+        ]);
+        if focus(field) {
+            line.fg(Color::Cyan)
+        } else {
+            line
+        }
+    };
+    let mut lines = vec![];
+    let mut tool = vec![label(Field::Tool, "Tool")];
+    for t in ALL_TOOLS {
+        let s = Span::raw(format!(" {t} "));
+        tool.push(if t == form.tool {
+            s.reversed()
+        } else {
+            s.dim()
+        });
+    }
+    lines.push(Line::from(tool));
+    let mut name = vec![label(Field::Name, "Name")];
+    name.extend(input_spans(&form.name, focus(Field::Name)));
+    lines.push(Line::from(name));
+    if form.tool == Tool::Pi {
+        let mut p = vec![label(Field::Provider, "Provider")];
+        p.extend(input_spans(&form.provider, focus(Field::Provider)));
+        lines.push(Line::from(p));
+        if !form.known_providers.is_empty() {
+            lines.push(
+                Line::from(format!(
+                    "             known: {}",
+                    form.known_providers.join(", ")
+                ))
+                .dim(),
+            );
+        }
+    }
+    lines.push(check(
+        Field::Headless,
+        form.headless,
+        "No browser on this machine (device code / paste a code)",
+    ));
+    lines.push(check(
+        Field::Switch,
+        form.switch,
+        "Make it the active login afterwards",
+    ));
+    lines.push(check(
+        Field::Force,
+        form.force,
+        "Replace an existing account with this name",
+    ));
+    let mut args = vec![label(Field::Args, "Extra args")];
+    args.extend(input_spans(&form.args, focus(Field::Args)));
+    if form.args.text().is_empty() && !focus(Field::Args) {
+        args.push(Span::raw("for the tool's login, e.g. --sso").dim());
+    }
+    lines.push(Line::from(args));
+    lines.push(Line::default());
+    let check = app.login_check(form);
+    if let Some(w) = check.warning {
+        lines.push(Line::from(w).fg(Color::Yellow));
+    }
+    if let Some(e) = &form.error {
+        lines.push(Line::from(e.clone()).fg(Color::Red));
+    }
+    lines.push(
+        Line::from(
+            "Runs the tool's own sign-in in this terminal; your current login is not affected.",
+        )
+        .dim(),
+    );
+    lines.push(key_hint(&[
+        ("⏎", "sign in"),
+        ("tab ↑↓", "field"),
+        ("←→", "tool"),
+        ("space", "toggle"),
+        ("esc", "cancel"),
+    ]));
+    draw_box(f, " Sign in to a new account ", lines, Color::Cyan);
 }
 
 fn key_hint(keys: &[(&str, &str)]) -> Line<'static> {
@@ -657,6 +769,23 @@ pub(crate) mod tests {
         assert!(s.contains("› ze d"), "{s}");
         assert!(s.contains("invalid name 'ze d'"), "{s}");
         assert!(s.contains("⏎ save") && s.contains("esc cancel"), "{s}");
+    }
+
+    #[test]
+    fn login_form_renders_fields_and_warning() {
+        let (mut a, _) = loaded();
+        a.selected = 4; // pi/anthropic
+        a.on_key(key('n'));
+        for c in "claude-a".chars() {
+            a.on_key(key(c));
+        }
+        let s = render(&a, 120, 34);
+        assert!(s.contains("Sign in to a new account"), "{s}");
+        assert!(s.contains("▸ Name") && s.contains("claude-a"), "{s}");
+        assert!(s.contains("Provider") && s.contains("known: anthropic, openai-codex, zai"));
+        assert!(s.contains("[ ] No browser on this machine"), "{s}");
+        assert!(s.contains("already exists"), "{s}");
+        assert!(s.contains("⏎ sign in"), "{s}");
     }
 
     #[test]
