@@ -3,7 +3,9 @@
 //! access happens here, so everything is unit-testable with a fake backend.
 
 use super::backend::Backend;
-use crate::render::{Group, Row, Snapshot, State};
+use super::input::Input;
+use crate::ops::label;
+use crate::render::{Group, Live, Row, Snapshot, State};
 use crate::store::Account;
 use crate::tools::{Meta, Slot, Tool};
 use crate::ui::{Collect, Level};
@@ -31,6 +33,21 @@ pub enum Op {
         name: String,
         answer: Option<bool>,
     },
+    /// Save the live login of `slot` as `name`.
+    Save {
+        slot: Slot,
+        name: String,
+        force: bool,
+        answer: Option<bool>,
+    },
+}
+
+/// ` -p <provider>` for pi slots.
+fn provider_flag(slot: &Slot) -> String {
+    slot.provider
+        .as_ref()
+        .map(|p| format!(" -p {p}"))
+        .unwrap_or_default()
 }
 
 impl Op {
@@ -39,6 +56,7 @@ impl Op {
         match self {
             Op::Refresh => "Loading accounts…",
             Op::Switch { .. } => "Switching…",
+            Op::Save { .. } => "Saving…",
         }
     }
     /// The equivalent command line, logged in the message area.
@@ -46,6 +64,14 @@ impl Op {
         match self {
             Op::Refresh => None,
             Op::Switch { tool, name, .. } => Some(format!("agentctl {tool} switch {name}")),
+            Op::Save {
+                slot, name, force, ..
+            } => Some(format!(
+                "agentctl {} save {name}{}{}",
+                slot.tool,
+                provider_flag(slot),
+                if *force { " --force" } else { "" }
+            )),
         }
     }
 }
@@ -76,50 +102,64 @@ pub struct Confirm {
     pub no: Option<Op>,
 }
 
+/// What a text prompt is for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PromptFor {
+    /// Save the live login of `slot`; `live` is the saved account it already belongs to.
+    Save { slot: Slot, live: Option<u32> },
+}
+
+/// A one-line text prompt.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Prompt {
+    pub title: String,
+    pub label: String,
+    pub input: Input,
+    pub purpose: PromptFor,
+    /// Why the current input cannot be used.
+    pub error: Option<String>,
+    /// What Enter does, e.g. "save".
+    pub submit: &'static str,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Modal {
     Confirm(Confirm),
+    Prompt(Prompt),
+}
+
+fn validate(purpose: &PromptFor, text: &str) -> Result<(), String> {
+    match purpose {
+        PromptFor::Save { .. } => crate::store::valid_name(text).map_err(|e| e.to_string()),
+    }
 }
 
 /// One key binding, for the footer and the help overlay.
 pub struct Binding {
     pub keys: &'static str,
     pub action: &'static str,
+    /// Also shown in the footer (the help overlay shows all).
+    pub footer: bool,
+}
+
+const fn bind(keys: &'static str, action: &'static str, footer: bool) -> Binding {
+    Binding {
+        keys,
+        action,
+        footer,
+    }
 }
 
 pub const BINDINGS: &[Binding] = &[
-    Binding {
-        keys: "↑↓",
-        action: "move",
-    },
-    Binding {
-        keys: "⏎",
-        action: "switch",
-    },
-    Binding {
-        keys: "tab",
-        action: "tool",
-    },
-    Binding {
-        keys: "f",
-        action: "pi provider",
-    },
-    Binding {
-        keys: "r",
-        action: "refresh",
-    },
-    Binding {
-        keys: "[ ]",
-        action: "scroll messages",
-    },
-    Binding {
-        keys: "?",
-        action: "help",
-    },
-    Binding {
-        keys: "q",
-        action: "quit",
-    },
+    bind("↑↓", "move", false),
+    bind("⏎", "switch", true),
+    bind("a", "save login", true),
+    bind("tab 1-4", "tool tab", false),
+    bind("f", "pi provider filter", false),
+    bind("r", "refresh", true),
+    bind("[ ]", "scroll messages", false),
+    bind("?", "help", true),
+    bind("q", "quit", true),
 ];
 
 /// Which tools the account list shows.
@@ -247,6 +287,26 @@ impl App {
             .find(|a| a.id == id)
     }
 
+    /// The live login of `slot`, if logged in.
+    pub fn live_of(&self, slot: &Slot) -> Option<&Live> {
+        self.snap
+            .tools
+            .iter()
+            .flat_map(|t| &t.slots)
+            .find(|s| s.slot == *slot)?
+            .live
+            .as_ref()
+    }
+
+    /// Select the row of `tool`'s account `name`, if it is shown.
+    fn select_account(&mut self, tool: Tool, name: &str) {
+        if let Some(i) = self.rows().iter().position(
+            |r| matches!(&r.kind, RowKind::Account(a, _) if a.tool == tool && a.name == name),
+        ) {
+            self.selected = i;
+        }
+    }
+
     /// The question `inspect_live` will ask before touching `slot` when its login changed since
     /// agentctl set it and cannot be verified (the `?` state). Same wording as the CLI.
     pub fn unverified_question(&self, slot: &Slot) -> Option<String> {
@@ -282,6 +342,89 @@ impl App {
         }
     }
 
+    /// `a`: ask for a name to save the selected slot's live login under.
+    fn on_save(&mut self) {
+        let Some(row) = self.selected_row() else {
+            return;
+        };
+        let slot = row.slot.clone();
+        let Some(live) = self.live_of(&slot).cloned() else {
+            self.say(
+                MsgKind::Warn,
+                format!(
+                    "There is no live {slot} login to save. Log in with `{}` first.",
+                    slot.tool
+                ),
+            );
+            return;
+        };
+        let who = crate::ops::describe(&live.meta);
+        let prefill = live
+            .account
+            .and_then(|id| self.account(id))
+            .map(|a| a.name.clone())
+            .unwrap_or_default();
+        self.modal = Some(Modal::Prompt(Prompt {
+            title: format!(" Save {slot} login "),
+            label: format!("Save the live {slot} login ({who}) as:"),
+            input: Input::new(&prefill),
+            purpose: PromptFor::Save {
+                slot,
+                live: live.account,
+            },
+            error: None,
+            submit: "save",
+        }));
+    }
+
+    /// Enter in a prompt: validate, then run (or confirm) the operation.
+    fn submit(&mut self, p: Prompt) -> Option<Op> {
+        let text = p.input.text();
+        if let Err(e) = validate(&p.purpose, &text) {
+            self.modal = Some(Modal::Prompt(Prompt {
+                error: Some(e),
+                ..p
+            }));
+            return None;
+        }
+        match p.purpose {
+            PromptFor::Save { slot, live } => {
+                let taken = self
+                    .snap
+                    .tools
+                    .iter()
+                    .flat_map(|t| &t.accounts)
+                    .map(|(a, _)| a)
+                    .find(|a| a.tool == slot.tool && a.name == text)
+                    .cloned();
+                let unsaved = self.live_of(&slot).is_some_and(|l| l.unsaved());
+                let op = |force, answer| Op::Save {
+                    slot: slot.clone(),
+                    name: text.clone(),
+                    force,
+                    answer,
+                };
+                match taken {
+                    // Would replace another account: the CLI needs --force for that.
+                    Some(a) if unsaved && live != Some(a.id) => {
+                        self.modal = Some(Modal::Confirm(Confirm {
+                            question: format!(
+                                "The name '{text}' is already used by {} account {}. Replace \
+                                 that account with the live {slot} login?",
+                                a.tool,
+                                label(&a)
+                            ),
+                            yes: op(true, None),
+                            no: None,
+                        }));
+                        None
+                    }
+                    _ => self.guarded(&slot, |answer| op(false, answer)),
+                }
+            }
+        }
+    }
+
     fn on_enter(&mut self) -> Option<Op> {
         let row = self.selected_row()?;
         match row.kind {
@@ -306,17 +449,32 @@ impl App {
     }
 
     fn on_modal_key(&mut self, key: KeyEvent) -> Option<Op> {
-        let Some(Modal::Confirm(c)) = &self.modal else {
-            return None;
-        };
-        let op = match key.code {
-            KeyCode::Char('y' | 'Y') => Some(c.yes.clone()),
-            KeyCode::Char('n' | 'N') => c.no.clone(),
-            KeyCode::Esc | KeyCode::Char('q') => None,
-            _ => return None,
-        };
-        self.modal = None;
-        op
+        match self.modal.take()? {
+            Modal::Confirm(c) => match key.code {
+                KeyCode::Char('y' | 'Y') => Some(c.yes),
+                KeyCode::Char('n' | 'N') => c.no,
+                KeyCode::Esc | KeyCode::Char('q') => None,
+                _ => {
+                    self.modal = Some(Modal::Confirm(c));
+                    None
+                }
+            },
+            Modal::Prompt(mut p) => match key.code {
+                KeyCode::Esc => None,
+                KeyCode::Enter => self.submit(p),
+                _ => {
+                    p.input.edit(key);
+                    let text = p.input.text();
+                    p.error = if text.is_empty() {
+                        None
+                    } else {
+                        validate(&p.purpose, &text).err()
+                    };
+                    self.modal = Some(Modal::Prompt(p));
+                    None
+                }
+            },
+        }
     }
 
     /// Rows of the account list for the current tab and provider filter.
@@ -479,6 +637,7 @@ impl App {
             KeyCode::Char('f') => self.cycle_provider(),
             KeyCode::Char('r') => return Some(Op::Refresh),
             KeyCode::Enter => return self.on_enter(),
+            KeyCode::Char('a') => self.on_save(),
             KeyCode::Char('[') => {
                 self.log_scroll = (self.log_scroll + 1).min(self.log.len().saturating_sub(1))
             }
@@ -502,6 +661,21 @@ impl App {
                 let r = backend.switch(tool, id, &mut sink);
                 self.finish(sink, answer, r.map(|_| ()));
                 self.reload(backend);
+            }
+            Op::Save {
+                slot,
+                name,
+                force,
+                answer,
+            } => {
+                let mut sink = Collect::answering(answer.unwrap_or(false));
+                let r = backend.save(&slot, &name, force, &mut sink);
+                let ok = r.is_ok();
+                self.finish(sink, answer, r);
+                self.reload(backend);
+                if ok {
+                    self.select_account(slot.tool, &name);
+                }
             }
         }
     }
@@ -836,6 +1010,162 @@ pub(crate) mod tests {
             assert_eq!(app.on_key(code(KeyCode::Enter)), None);
             assert_eq!(app.log.last().unwrap().kind, MsgKind::Warn);
         }
+    }
+
+    fn type_text(app: &mut App, text: &str) {
+        for c in text.chars() {
+            assert_eq!(app.on_key(key(c)), None);
+        }
+    }
+
+    fn prompt(app: &App) -> &Prompt {
+        match &app.modal {
+            Some(Modal::Prompt(p)) => p,
+            m => panic!("prompt expected, got {m:?}"),
+        }
+    }
+
+    #[test]
+    fn save_unsaved_login_with_validated_name() {
+        let (mut app, mut b) = loaded();
+        select(&mut app, "unsaved:pi:zai");
+        assert_eq!(app.on_key(key('a')), None);
+        let p = prompt(&app);
+        assert_eq!(
+            p.input.text(),
+            "",
+            "nothing to prefill for an unsaved login"
+        );
+        assert_eq!(
+            p.purpose,
+            PromptFor::Save {
+                slot: Slot::new(Tool::Pi, Some("zai".into())),
+                live: None
+            }
+        );
+
+        // invalid while typing, and Enter refuses it
+        type_text(&mut app, "q/");
+        assert!(!app.quit, "q is text inside a prompt");
+        assert!(
+            prompt(&app)
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("invalid name 'q/'")
+        );
+        assert_eq!(app.on_key(code(KeyCode::Enter)), None);
+        assert!(prompt(&app).error.is_some(), "still open with the error");
+        type_text(&mut app, "1");
+        assert_eq!(app.on_key(code(KeyCode::Enter)), None);
+        app.on_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        assert_eq!(prompt(&app).error, None, "empty input shows no error");
+        type_text(&mut app, "zed");
+
+        // pi provider comes from the row
+        let op = app.on_key(code(KeyCode::Enter)).expect("save op");
+        assert!(app.modal.is_none());
+        assert_eq!(
+            op,
+            Op::Save {
+                slot: Slot::new(Tool::Pi, Some("zai".into())),
+                name: "zed".into(),
+                force: false,
+                answer: None
+            }
+        );
+        // the new account shows up and gets selected
+        b.snap.tools[2]
+            .slots
+            .retain(|s| s.slot.provider.as_deref() != Some("zai"));
+        b.snap.tools[2].accounts.push((
+            crate::tui::backend::fake::account(7, Tool::Pi, Some("zai"), "zed"),
+            State::Active,
+        ));
+        app.perform(op, &mut b);
+        assert_eq!(b.calls[1], "save pi:zai zed force=false");
+        assert_eq!(app.log[0].text, "› agentctl pi save zed -p zai");
+        assert_eq!(names(&app)[app.selected], "zed");
+    }
+
+    #[test]
+    fn save_under_a_taken_name_confirms_then_forces() {
+        let (mut app, mut b) = loaded();
+        select(&mut app, "unsaved:pi:zai");
+        app.on_key(key('a'));
+        type_text(&mut app, "gpt");
+        assert_eq!(app.on_key(code(KeyCode::Enter)), None);
+        let Some(Modal::Confirm(c)) = &app.modal else {
+            panic!("overwrite confirm expected")
+        };
+        assert!(
+            c.question
+                .starts_with("The name 'gpt' is already used by pi account 'gpt' (id 3,"),
+            "{}",
+            c.question
+        );
+        assert_eq!(app.on_key(key('n')), None, "n cancels");
+        assert!(app.modal.is_none());
+
+        app.on_key(key('a'));
+        type_text(&mut app, "gpt");
+        app.on_key(code(KeyCode::Enter));
+        let op = app.on_key(key('y')).expect("forced save");
+        assert!(matches!(&op, Op::Save { force: true, name, .. } if name == "gpt"));
+        app.perform(op, &mut b);
+        assert_eq!(b.calls[1], "save pi:zai gpt force=true");
+        assert_eq!(app.log[0].text, "› agentctl pi save gpt -p zai --force");
+    }
+
+    #[test]
+    fn save_active_login_prefills_its_name_and_refreshes() {
+        let (mut app, _) = loaded();
+        select(&mut app, "personal"); // same slot as the active 'work'
+        app.on_key(key('a'));
+        assert_eq!(prompt(&app).input.text(), "work");
+        let op = app
+            .on_key(code(KeyCode::Enter))
+            .expect("no overwrite question");
+        assert!(matches!(op, Op::Save { force: false, ref name, .. } if name == "work"));
+    }
+
+    #[test]
+    fn save_needs_a_live_login_and_asks_when_unverified() {
+        let (mut app, _) = loaded();
+        select(&mut app, "none:codex");
+        app.on_key(key('a'));
+        assert!(app.modal.is_none());
+        assert!(app.log.last().unwrap().text.contains("no live codex login"));
+
+        select(&mut app, "claude-a");
+        app.on_key(key('a'));
+        type_text(&mut app, "ca");
+        assert_eq!(app.on_key(code(KeyCode::Enter)), None);
+        let Some(Modal::Confirm(c)) = &app.modal else {
+            panic!("unverified question expected")
+        };
+        assert!(
+            c.question
+                .contains("login changed since agentctl set it to 'claude-a'")
+        );
+        let op = app.on_key(key('y')).unwrap();
+        assert!(matches!(
+            op,
+            Op::Save {
+                answer: Some(true),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn esc_cancels_a_prompt() {
+        let (mut app, b) = loaded();
+        app.on_key(key('a'));
+        type_text(&mut app, "x");
+        assert_eq!(app.on_key(code(KeyCode::Esc)), None);
+        assert!(app.modal.is_none() && !app.quit);
+        assert_eq!(b.calls, ["snapshot"]);
     }
 
     #[test]

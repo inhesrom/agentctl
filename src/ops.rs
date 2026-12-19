@@ -199,13 +199,19 @@ pub fn label(a: &Account) -> String {
     format!("'{}' (id {}, {})", a.name, a.id, describe(&a.meta))
 }
 
-pub fn save(tool: Tool, name: &str, provider: Option<String>, force: bool) -> Result<()> {
+pub fn save(
+    tool: Tool,
+    name: &str,
+    provider: Option<String>,
+    force: bool,
+    sink: &mut dyn Sink,
+) -> Result<()> {
     check_provider(tool, &provider)?;
     valid_name(name)?;
     let homes = Homes::native()?;
     let slot = save_slot(&homes, tool, provider)?;
     let mut store = Store::open()?;
-    let info = inspect_live(&mut store, &homes, &slot, true, Some(&mut ui::Cli))?
+    let info = inspect_live(&mut store, &homes, &slot, true, Some(&mut *sink))?
         .ok_or_else(|| no_login(&homes, tool))?;
 
     if let Some(id) = info.account {
@@ -216,18 +222,18 @@ pub fn save(tool: Tool, name: &str, provider: Option<String>, force: bool) -> Re
                 fingerprint: info.fp.clone(),
             },
         );
-        crate::paseo::auto(&mut store, &homes, &mut ui::Cli);
+        crate::paseo::auto(&mut store, &homes, sink);
         store.save()?;
         let a = store.get(id).expect("matched account exists");
         if a.name == name {
-            println!("Updated saved {slot} account {}", label(a));
+            sink.info(format!("Updated saved {slot} account {}", label(a)));
         } else {
-            println!(
+            sink.info(format!(
                 "This {slot} login is already saved as {} — credential refreshed.\n\
                  Rename it with: agentctl {tool} rename {} {name}",
                 label(a),
                 a.name
-            );
+            ));
         }
         return Ok(());
     }
@@ -255,14 +261,15 @@ pub fn save(tool: Tool, name: &str, provider: Option<String>, force: bool) -> Re
             fingerprint: info.fp.clone(),
         },
     );
-    crate::paseo::auto(&mut store, &homes, &mut ui::Cli);
+    crate::paseo::auto(&mut store, &homes, sink);
     store.save()?;
     let a = store.get(id).expect("just saved");
-    println!("Saved {slot} account {}", label(a));
+    sink.info(format!("Saved {slot} account {}", label(a)));
     if a.meta.identity.is_none() {
-        eprintln!(
+        sink.warn(
             "note: this login has no offline identity, so agentctl recognises it by its exact \
              token until verified online"
+                .into(),
         );
     }
     Ok(())

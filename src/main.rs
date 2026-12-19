@@ -208,7 +208,7 @@ fn run_tool(tool: Tool, cmd: ToolCmd) -> Result<i32> {
             name,
             provider,
             force,
-        } => ops::save(tool, &name, provider, force)?,
+        } => ops::save(tool, &name, provider, force, &mut ui::Cli)?,
         ToolCmd::List { provider, json } => ops::list(Some(tool), provider, json)?,
         ToolCmd::Switch { target, provider } => ops::switch(tool, &target, provider, &mut ui::Cli)?,
         ToolCmd::Status { json } => ops::status(Some(tool), json)?,

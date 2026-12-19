@@ -3,7 +3,7 @@
 
 use crate::render::{self, Snapshot};
 use crate::store::Store;
-use crate::tools::{ALL_TOOLS, Homes, Tool};
+use crate::tools::{ALL_TOOLS, Homes, Slot, Tool};
 use crate::ui::Sink;
 use anyhow::Result;
 
@@ -14,6 +14,8 @@ pub trait Backend {
     fn snapshot(&mut self) -> Result<Snapshot>;
     /// `agentctl <tool> switch <id>`
     fn switch(&mut self, tool: Tool, id: u32, sink: &mut dyn Sink) -> Result<()>;
+    /// `agentctl <tool> save <name> [-p <provider>] [--force]`: save the live login of `slot`.
+    fn save(&mut self, slot: &Slot, name: &str, force: bool, sink: &mut dyn Sink) -> Result<()>;
 }
 
 pub struct Real;
@@ -31,6 +33,10 @@ impl Backend for Real {
     fn switch(&mut self, tool: Tool, id: u32, sink: &mut dyn Sink) -> Result<()> {
         crate::ops::switch(tool, &id.to_string(), None, sink)
     }
+
+    fn save(&mut self, slot: &Slot, name: &str, force: bool, sink: &mut dyn Sink) -> Result<()> {
+        crate::ops::save(slot.tool, name, slot.provider.clone(), force, sink)
+    }
 }
 
 #[cfg(test)]
@@ -38,7 +44,7 @@ pub mod fake {
     use super::*;
     use crate::render::{Live, LiveSlot, State, ToolSnap};
     use crate::store::Account;
-    use crate::tools::{Meta, Slot, Tool};
+    use crate::tools::Meta;
     use std::collections::BTreeMap;
 
     /// Records calls; returns canned data. `say` lines are sent to the sink by every operation;
@@ -85,6 +91,15 @@ pub mod fake {
         }
         fn switch(&mut self, tool: Tool, id: u32, sink: &mut dyn Sink) -> Result<()> {
             self.op(format!("switch {tool} {id}"), sink)
+        }
+        fn save(
+            &mut self,
+            slot: &Slot,
+            name: &str,
+            force: bool,
+            sink: &mut dyn Sink,
+        ) -> Result<()> {
+            self.op(format!("save {} {name} force={force}", slot.key()), sink)
         }
     }
 

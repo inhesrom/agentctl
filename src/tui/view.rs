@@ -1,6 +1,6 @@
 //! Rendering. Pure function of `App`; tested against ratatui's `TestBackend`.
 
-use super::app::{App, BINDINGS, Modal, MsgKind, RowKind, RowView, TABS};
+use super::app::{App, BINDINGS, Confirm, Modal, MsgKind, Prompt, RowKind, RowView, TABS};
 use crate::render::{State, UNVERIFIED_NOTE, not_logged_in_hint, plan_label};
 use crate::tools::{Meta, Tool};
 use ratatui::Frame;
@@ -98,35 +98,71 @@ fn draw_messages(f: &mut Frame, app: &App, area: Rect) {
 }
 
 fn draw_modal(f: &mut Frame, m: &Modal) {
-    let Modal::Confirm(c) = m;
-    let mut lines = vec![Line::from(c.question.clone()), Line::default()];
-    lines.push(Line::from(vec![
-        Span::raw("y").bold(),
-        Span::raw(" yes   ").dim(),
-        Span::raw("n").bold(),
-        Span::raw(if c.no.is_some() {
-            " no   "
-        } else {
-            " cancel   "
-        })
-        .dim(),
-        Span::raw("esc").bold(),
-        Span::raw(" cancel").dim(),
-    ]));
-    let w = 64.min(f.area().width);
+    match m {
+        Modal::Confirm(c) => draw_confirm(f, c),
+        Modal::Prompt(p) => draw_prompt(f, p),
+    }
+}
+
+fn key_hint(keys: &[(&str, &str)]) -> Line<'static> {
+    let mut spans = vec![];
+    for (k, what) in keys {
+        spans.push(Span::raw(k.to_string()).bold());
+        spans.push(Span::raw(format!(" {what}   ")).dim());
+    }
+    Line::from(spans)
+}
+
+/// A bordered box sized to its (wrapped) lines, centered on screen.
+fn draw_box(f: &mut Frame, title: &str, lines: Vec<Line<'static>>, color: Color) {
+    let w = 72.min(f.area().width);
     let h: u16 = lines
         .iter()
-        .map(|l| wrapped_rows(&l.to_string(), w - 2) as u16)
+        .map(|l| wrapped_rows(&l.to_string(), w.saturating_sub(2)) as u16)
         .sum::<u16>()
         + 2;
     let area = centered(f.area(), w, h);
     f.render_widget(Clear, area);
     f.render_widget(
-        Paragraph::new(lines)
-            .wrap(Wrap { trim: false })
-            .block(Block::bordered().title(" Confirm ").fg(Color::Yellow)),
+        Paragraph::new(lines).wrap(Wrap { trim: false }).block(
+            Block::bordered()
+                .title(title.to_string())
+                .border_style(Style::new().fg(color)),
+        ),
         area,
     );
+}
+
+fn draw_confirm(f: &mut Frame, c: &Confirm) {
+    let lines = vec![
+        Line::from(c.question.clone()),
+        Line::default(),
+        key_hint(&[
+            ("y", "yes"),
+            ("n", if c.no.is_some() { "no" } else { "cancel" }),
+            ("esc", "cancel"),
+        ]),
+    ];
+    draw_box(f, " Confirm ", lines, Color::Yellow);
+}
+
+fn draw_prompt(f: &mut Frame, p: &Prompt) {
+    let (before, at, after) = p.input.split();
+    let mut lines = vec![
+        Line::from(p.label.clone()),
+        Line::from(vec![
+            Span::raw("› ").bold(),
+            Span::raw(before),
+            Span::raw(at).reversed(),
+            Span::raw(after),
+        ]),
+    ];
+    if let Some(e) = &p.error {
+        lines.push(Line::from(e.clone()).fg(Color::Red));
+    }
+    lines.push(Line::default());
+    lines.push(key_hint(&[("⏎", p.submit), ("esc", "cancel")]));
+    draw_box(f, &p.title, lines, Color::Cyan);
 }
 
 fn header_line(app: &App) -> Line<'static> {
@@ -160,7 +196,7 @@ fn footer_line(app: &App) -> Line<'static> {
         return Line::from(format!(" {b}")).fg(Color::Yellow).bold();
     }
     let mut spans = vec![Span::raw(" ")];
-    for b in BINDINGS {
+    for b in BINDINGS.iter().filter(|b| b.footer) {
         spans.push(Span::raw(b.keys).bold());
         spans.push(Span::raw(format!(" {}  ", b.action)).dim());
     }
@@ -398,15 +434,11 @@ fn draw_help(f: &mut Frame) {
         .iter()
         .map(|b| {
             Line::from(vec![
-                Span::raw(format!(" {:<8}", b.keys)).bold(),
+                Span::raw(format!(" {:<9}", b.keys)).bold(),
                 b.action.into(),
             ])
         })
         .collect();
-    lines.push(Line::from(vec![
-        Span::raw(" 1-4     ").bold(),
-        "tool tab".into(),
-    ]));
     lines.push(Line::default());
     lines.push(Line::from(" Press any key to close.").dim());
     let area = centered(f.area(), 60, lines.len() as u16 + 2);
@@ -606,6 +638,25 @@ pub(crate) mod tests {
             s.contains("y yes") && s.contains("n no") && s.contains("esc cancel"),
             "{s}"
         );
+    }
+
+    #[test]
+    fn prompt_renders_label_input_and_error() {
+        let (mut a, _) = loaded();
+        a.on_key(code(KeyCode::End)); // pi/zai, not saved
+        a.on_key(key('a'));
+        for c in "ze d".chars() {
+            a.on_key(key(c));
+        }
+        let s = render(&a, 120, 30);
+        assert!(s.contains("Save pi (zai) login"), "{s}");
+        assert!(
+            s.contains("Save the live pi (zai) login (zed@example.com, Plus) as:"),
+            "{s}"
+        );
+        assert!(s.contains("› ze d"), "{s}");
+        assert!(s.contains("invalid name 'ze d'"), "{s}");
+        assert!(s.contains("⏎ save") && s.contains("esc cancel"), "{s}");
     }
 
     #[test]
