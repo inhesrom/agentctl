@@ -1,6 +1,8 @@
 //! Rendering. Pure function of `App`; tested against ratatui's `TestBackend`.
 
-use super::app::{App, BINDINGS, Confirm, Modal, MsgKind, Panel, Prompt, RowKind, RowView, TABS};
+use super::app::{
+    App, BINDINGS, Confirm, Modal, MsgKind, Panel, Prompt, RowKind, RowView, TABS, UpdateState,
+};
 use super::form::{Field, LoginForm};
 use super::input::Input;
 use crate::render::{State, UNVERIFIED_NOTE, not_logged_in_hint, plan_label};
@@ -38,8 +40,10 @@ pub fn draw(f: &mut Frame, app: &App) {
     draw_details(f, app, details);
     draw_messages(f, app, messages);
     f.render_widget(footer_line(app), footer);
-    if app.panel == Some(Panel::Paseo) {
-        draw_paseo(f, app);
+    match app.panel {
+        Some(Panel::Paseo) => draw_paseo(f, app),
+        Some(Panel::Update) => draw_update(f, app),
+        None => {}
     }
     if let Some(m) = &app.modal {
         draw_modal(f, app, m);
@@ -366,6 +370,45 @@ fn draw_paseo(f: &mut Frame, app: &App) {
     draw_box(f, " Paseo ", lines, Color::Magenta);
 }
 
+fn draw_update(f: &mut Frame, app: &App) {
+    let mut lines = vec![field("installed", format!("v{}", app.header.version))];
+    let mut keys = vec![("r", "check again"), ("esc", "close")];
+    match &app.update {
+        UpdateState::NotChecked => lines.push(Line::from("Checking GitHub…").dim()),
+        UpdateState::Failed(e) => {
+            lines.push(Line::default());
+            lines.push(Line::from(format!("error: {e}")).fg(Color::Red));
+        }
+        UpdateState::Checked(info) => {
+            lines.push(field("latest", info.tag.clone()));
+            lines.push(Line::default());
+            if info.newer {
+                lines.push(Line::from(format!("{} is available.", info.tag)).fg(Color::Green));
+                keys.insert(0, ("i", "install"));
+            } else {
+                lines.push(Line::from("agentctl is up to date."));
+                keys.insert(0, ("i", "reinstall"));
+            }
+        }
+        UpdateState::Installed(tag) => {
+            lines.push(field("latest", tag.clone()));
+            lines.push(Line::default());
+            lines.push(
+                Line::from(format!(
+                    "Installed {tag}. Quit and restart agentctl tui to use it."
+                ))
+                .fg(Color::Green),
+            );
+        }
+    }
+    lines.push(Line::default());
+    lines.push(
+        Line::from("Downloads come from GitHub releases and are checked against SHA256SUMS.").dim(),
+    );
+    lines.push(key_hint(&keys));
+    draw_box(f, " Update agentctl ", lines, Color::Green);
+}
+
 fn tabs_line(app: &App) -> Tabs<'static> {
     let titles = TABS
         .iter()
@@ -679,7 +722,7 @@ pub(crate) mod tests {
 
     #[test]
     fn header_and_footer() {
-        let s = render(&app(), 100, 10);
+        let s = render(&app(), 120, 10);
         let lines: Vec<&str> = s.lines().collect();
         assert!(lines[0].contains("agentctl v9.9.9"), "{s}");
         assert!(lines[0].contains("store /tmp/store"), "{s}");
@@ -895,6 +938,30 @@ pub(crate) mod tests {
             s.lines().next().unwrap().contains("Paseo not installed"),
             "{s}"
         );
+    }
+
+    #[test]
+    fn update_panel_states() {
+        use crate::tui::app::Op;
+        use crate::update::UpdateInfo;
+        let (mut a, mut b) = loaded();
+        assert_eq!(a.on_key(key('u')), Some(Op::UpdateCheck));
+        assert!(render(&a, 120, 30).contains("Checking GitHub…"));
+        b.update = Ok(UpdateInfo::fake("9.9.9", "v9.9.10", true));
+        a.perform(Op::UpdateCheck, &mut b);
+        let s = render(&a, 120, 30);
+        assert!(
+            s.contains("Update agentctl") && s.contains("v9.9.10 is available."),
+            "{s}"
+        );
+        assert!(s.contains("i install"), "{s}");
+        b.update = Ok(UpdateInfo::fake("9.9.9", "v9.9.9", false));
+        a.perform(Op::UpdateCheck, &mut b);
+        let s = render(&a, 120, 30);
+        assert!(s.contains("up to date") && s.contains("i reinstall"), "{s}");
+        b.update = Err("GET https://api.github.com/…: timeout".into());
+        a.perform(Op::UpdateCheck, &mut b);
+        assert!(render(&a, 120, 30).contains("error: GET https://api.github.com/…: timeout"));
     }
 
     #[test]

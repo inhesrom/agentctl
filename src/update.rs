@@ -1,6 +1,7 @@
 //! `agentctl update`: replace the running binary with the latest GitHub release asset after
 //! verifying it against the release's SHA256SUMS.
 
+use crate::ui::Sink;
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -110,7 +111,33 @@ fn extract(archive: &[u8], asset: &str) -> Result<Vec<u8>> {
     bail!("{BIN} not found in the release archive")
 }
 
-pub fn update(check: bool, force: bool) -> Result<()> {
+/// The latest release compared with this binary.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UpdateInfo {
+    /// This binary's version, e.g. `0.1.4`.
+    pub current: String,
+    /// The latest release's tag, e.g. `v0.1.5`.
+    pub tag: String,
+    /// The latest release is newer than this binary.
+    pub newer: bool,
+    release: Value,
+}
+
+#[cfg(all(test, feature = "tui"))]
+impl UpdateInfo {
+    /// An `UpdateInfo` without release assets (installing it fails), for tests.
+    pub fn fake(current: &str, tag: &str, newer: bool) -> UpdateInfo {
+        UpdateInfo {
+            current: current.into(),
+            tag: tag.into(),
+            newer,
+            release: Value::Null,
+        }
+    }
+}
+
+/// Ask GitHub for the latest release.
+pub fn check() -> Result<UpdateInfo> {
     let current = env!("CARGO_PKG_VERSION");
     let url = format!("{}/repos/{REPO}/releases/latest", api_base());
     let rel: Value = serde_json::from_slice(&get(&url, "application/vnd.github+json")?)
@@ -118,22 +145,22 @@ pub fn update(check: bool, force: bool) -> Result<()> {
     let tag = rel
         .get("tag_name")
         .and_then(Value::as_str)
-        .context("latest release has no tag")?;
-    let latest = parse_version(tag).with_context(|| format!("unrecognised release tag '{tag}'"))?;
+        .context("latest release has no tag")?
+        .to_string();
+    let latest =
+        parse_version(&tag).with_context(|| format!("unrecognised release tag '{tag}'"))?;
     let cur = parse_version(current).expect("crate version is semver");
-    if latest <= cur && !force {
-        println!("agentctl v{current} is up to date (latest release: {tag})");
-        return Ok(());
-    }
-    if check {
-        if latest > cur {
-            println!("Update available: v{current} -> {tag}. Run `agentctl update`.");
-        } else {
-            println!("agentctl v{current} is up to date (latest release: {tag})");
-        }
-        return Ok(());
-    }
+    Ok(UpdateInfo {
+        current: current.into(),
+        newer: latest > cur,
+        tag,
+        release: rel,
+    })
+}
 
+/// Download the release in `info`, verify it against its SHA256SUMS and replace this binary.
+pub fn install(info: &UpdateInfo, sink: &mut dyn Sink) -> Result<()> {
+    let (current, tag, rel) = (&info.current, &info.tag, &info.release);
     let asset = asset_name(std::env::consts::OS, std::env::consts::ARCH)
         .context("no prebuilt agentctl for this platform; build from source")?;
     let assets = rel
@@ -152,7 +179,7 @@ pub fn update(check: bool, force: bool) -> Result<()> {
     let sums_url =
         url_of("SHA256SUMS").with_context(|| format!("release {tag} has no SHA256SUMS"))?;
 
-    eprintln!("Downloading {asset} ({tag})...");
+    sink.warn(format!("Downloading {asset} ({tag})..."));
     let sums = String::from_utf8(get(&sums_url, "application/octet-stream")?)?;
     let archive = get(&asset_url, "application/octet-stream")?;
     let want = expected_sha(&sums, asset)
@@ -176,8 +203,33 @@ pub fn update(check: bool, force: bool) -> Result<()> {
     let result = self_replace::self_replace(&tmp);
     let _ = std::fs::remove_file(&tmp);
     result.context("replacing the agentctl binary (do you have write access to it?)")?;
-    println!("Updated agentctl v{current} -> {tag}");
+    sink.info(format!("Updated agentctl v{current} -> {tag}"));
     Ok(())
+}
+
+/// `agentctl update [--check] [--force]`
+pub fn update(check_only: bool, force: bool, sink: &mut dyn Sink) -> Result<()> {
+    let info = check()?;
+    let (current, tag) = (&info.current, &info.tag);
+    if !info.newer && !force {
+        sink.info(format!(
+            "agentctl v{current} is up to date (latest release: {tag})"
+        ));
+        return Ok(());
+    }
+    if check_only {
+        if info.newer {
+            sink.info(format!(
+                "Update available: v{current} -> {tag}. Run `agentctl update`."
+            ));
+        } else {
+            sink.info(format!(
+                "agentctl v{current} is up to date (latest release: {tag})"
+            ));
+        }
+        return Ok(());
+    }
+    install(&info, sink)
 }
 
 #[cfg(test)]

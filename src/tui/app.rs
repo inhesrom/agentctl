@@ -11,6 +11,7 @@ use crate::render::{Group, Live, Row, Snapshot, State};
 use crate::store::Account;
 use crate::tools::{Meta, Slot, Tool};
 use crate::ui::{Collect, Level};
+use crate::update::UpdateInfo;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::path::PathBuf;
 
@@ -63,6 +64,11 @@ pub enum Op {
     },
     PaseoSync,
     PaseoOff,
+    UpdateCheck,
+    /// Install the release found by the last check (`reinstall`: it is not newer; `--force`).
+    UpdateInstall {
+        reinstall: bool,
+    },
     /// Sign in to a new account with the tool's own login, on the user's terminal.
     Login {
         tool: Tool,
@@ -96,6 +102,8 @@ impl Op {
             Op::Login { .. } => "Signing in…",
             Op::PaseoSync => "Updating Paseo providers…",
             Op::PaseoOff => "Removing Paseo providers…",
+            Op::UpdateCheck => "Checking GitHub for a newer agentctl…",
+            Op::UpdateInstall { .. } => "Downloading and installing agentctl…",
         }
     }
 
@@ -140,6 +148,12 @@ impl Op {
             Op::Refresh => None,
             Op::PaseoSync => Some("agentctl paseo sync".into()),
             Op::PaseoOff => Some("agentctl paseo off".into()),
+            Op::UpdateCheck => Some("agentctl update --check".into()),
+            Op::UpdateInstall { reinstall } => Some(if *reinstall {
+                "agentctl update --force".into()
+            } else {
+                "agentctl update".into()
+            }),
             Op::Switch { tool, name, .. } => Some(format!("agentctl {tool} switch {name}")),
             Op::Save {
                 slot, name, force, ..
@@ -258,6 +272,19 @@ pub enum Modal {
 pub enum Panel {
     /// `agentctl paseo status|sync|off`
     Paseo,
+    /// `agentctl update [--check] [--force]`
+    Update,
+}
+
+/// What the update panel knows.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum UpdateState {
+    #[default]
+    NotChecked,
+    Checked(UpdateInfo),
+    Failed(String),
+    /// Installed this tag; the running TUI is still the old binary.
+    Installed(String),
 }
 
 /// Problems with a login form: `error` blocks submitting, `warning` is advice.
@@ -292,6 +319,7 @@ pub const BINDINGS: &[Binding] = &[
     bind("x", "run", true),
     bind("n", "new login", true),
     bind("p", "Paseo", true),
+    bind("u", "update", true),
     bind("tab 1-4", "tool tab", false),
     bind("f", "pi provider filter", false),
     bind("r", "refresh", true),
@@ -391,6 +419,7 @@ pub struct App {
     pub panel: Option<Panel>,
     /// Paseo integration state, refreshed with the accounts.
     pub paseo: Option<PaseoInfo>,
+    pub update: UpdateState,
 }
 
 impl App {
@@ -410,6 +439,7 @@ impl App {
             modal: None,
             panel: None,
             paseo: None,
+            update: UpdateState::NotChecked,
         }
     }
 
@@ -680,7 +710,38 @@ impl App {
     fn on_panel_key(&mut self, panel: Panel, key: KeyEvent) -> Option<Op> {
         match (panel, key.code) {
             (_, KeyCode::Esc | KeyCode::Char('q')) => self.panel = None,
-            (_, KeyCode::Char('r')) => return Some(Op::Refresh),
+            (Panel::Paseo, KeyCode::Char('r')) => return Some(Op::Refresh),
+            (Panel::Update, KeyCode::Char('r')) => return Some(Op::UpdateCheck),
+            (Panel::Update, KeyCode::Char('u')) => self.panel = None,
+            (Panel::Update, KeyCode::Char('i')) => match &self.update {
+                UpdateState::Checked(info) => {
+                    let question = if info.newer {
+                        format!(
+                            "Download agentctl {} from GitHub, verify its checksum and replace \
+                             this binary (v{})?",
+                            info.tag, info.current
+                        )
+                    } else {
+                        format!(
+                            "agentctl v{} is already the latest release. Download and reinstall \
+                             {} anyway?",
+                            info.current, info.tag
+                        )
+                    };
+                    self.modal = Some(Modal::Confirm(Confirm {
+                        question,
+                        yes: Op::UpdateInstall {
+                            reinstall: !info.newer,
+                        },
+                        no: None,
+                    }));
+                }
+                UpdateState::Installed(tag) => {
+                    let msg = format!("{tag} is installed; restart agentctl tui to use it.");
+                    self.say(MsgKind::Info, msg);
+                }
+                _ => self.say(MsgKind::Warn, "Check for updates first (r)."),
+            },
             (_, KeyCode::Char('?')) => self.help = true,
             (_, KeyCode::Char('[')) => {
                 self.log_scroll = (self.log_scroll + 1).min(self.log.len().saturating_sub(1))
@@ -1035,6 +1096,10 @@ impl App {
                 self.panel = Some(Panel::Paseo);
                 return Some(Op::Refresh);
             }
+            KeyCode::Char('u') => {
+                self.panel = Some(Panel::Update);
+                return Some(Op::UpdateCheck);
+            }
             KeyCode::Char('[') => {
                 self.log_scroll = (self.log_scroll + 1).min(self.log.len().saturating_sub(1))
             }
@@ -1115,6 +1180,44 @@ impl App {
                 let r = backend.paseo_off(&mut sink);
                 self.finish(sink, None, r);
                 self.reload(backend);
+            }
+            Op::UpdateCheck => match backend.update_check() {
+                Ok(info) => {
+                    self.say(
+                        MsgKind::Info,
+                        if info.newer {
+                            format!("Update available: v{} -> {}.", info.current, info.tag)
+                        } else {
+                            format!(
+                                "agentctl v{} is up to date (latest release: {})",
+                                info.current, info.tag
+                            )
+                        },
+                    );
+                    self.update = UpdateState::Checked(info);
+                }
+                Err(e) => {
+                    let e = format!("{e:#}");
+                    self.say(MsgKind::Error, format!("error: {e}"));
+                    self.update = UpdateState::Failed(e);
+                }
+            },
+            Op::UpdateInstall { .. } => {
+                let UpdateState::Checked(info) = self.update.clone() else {
+                    self.say(MsgKind::Warn, "Check for updates first (r).");
+                    return;
+                };
+                let mut sink = Collect::default();
+                let r = backend.update_install(&info, &mut sink);
+                let ok = r.is_ok();
+                self.finish(sink, None, r);
+                if ok {
+                    self.say(
+                        MsgKind::Info,
+                        format!("Restart agentctl tui to use {}.", info.tag),
+                    );
+                    self.update = UpdateState::Installed(info.tag);
+                }
             }
             ref login @ Op::Login { tool, ref name, .. } => {
                 let opts = login.login_opts().expect("login op");
@@ -2127,6 +2230,106 @@ pub(crate) mod tests {
         // off still works (it also turns automatic sync off), after asking
         app.on_key(key('o'));
         assert_eq!(app.on_key(key('y')), Some(Op::PaseoOff));
+    }
+
+    fn update_app(info: Result<UpdateInfo, String>) -> (App, Fake) {
+        let (mut app, mut b) = loaded();
+        b.update = info;
+        let op = app.on_key(key('u')).expect("check");
+        assert_eq!(op, Op::UpdateCheck);
+        assert_eq!(app.panel, Some(Panel::Update));
+        app.perform(op, &mut b);
+        (app, b)
+    }
+
+    #[test]
+    fn update_newer_release_installs_after_confirm() {
+        let (mut app, mut b) = update_app(Ok(UpdateInfo::fake("0.1.4", "v0.2.0", true)));
+        assert!(matches!(&app.update, UpdateState::Checked(i) if i.newer));
+        assert_eq!(
+            log_of(&app),
+            [
+                (MsgKind::Command, "› agentctl update --check".into()),
+                (MsgKind::Info, "Update available: v0.1.4 -> v0.2.0.".into()),
+            ]
+        );
+        assert_eq!(app.on_key(key('i')), None);
+        let Some(Modal::Confirm(c)) = &app.modal else {
+            panic!("confirm expected")
+        };
+        assert!(
+            c.question
+                .starts_with("Download agentctl v0.2.0 from GitHub")
+        );
+        let op = app.on_key(key('y')).expect("install");
+        assert_eq!(op, Op::UpdateInstall { reinstall: false });
+        b.say = vec![(Level::Info, "Updated agentctl v0.1.4 -> v0.2.0".into())];
+        app.perform(op, &mut b);
+        assert_eq!(b.calls.last().unwrap(), "update install v0.2.0");
+        assert_eq!(app.update, UpdateState::Installed("v0.2.0".into()));
+        assert!(log_of(&app).ends_with(&[
+            (MsgKind::Command, "› agentctl update".into()),
+            (MsgKind::Info, "Updated agentctl v0.1.4 -> v0.2.0".into()),
+            (MsgKind::Info, "Restart agentctl tui to use v0.2.0.".into()),
+        ]));
+    }
+
+    #[test]
+    fn update_up_to_date_offers_reinstall() {
+        let (mut app, mut b) = update_app(Ok(UpdateInfo::fake("0.1.4", "v0.1.4", false)));
+        assert_eq!(
+            app.log.last().unwrap().text,
+            "agentctl v0.1.4 is up to date (latest release: v0.1.4)"
+        );
+        app.on_key(key('i'));
+        let Some(Modal::Confirm(c)) = &app.modal else {
+            panic!("confirm expected")
+        };
+        assert!(c.question.contains("already the latest release"));
+        assert_eq!(app.on_key(code(KeyCode::Esc)), None, "cancel");
+        assert_eq!(
+            b.calls
+                .iter()
+                .filter(|c| c.starts_with("update install"))
+                .count(),
+            0
+        );
+        app.on_key(key('i'));
+        let op = app.on_key(key('y')).unwrap();
+        assert_eq!(op, Op::UpdateInstall { reinstall: true });
+        assert_eq!(op.command().unwrap(), "agentctl update --force");
+        // a failed download keeps the checked state and shows the error
+        b.fail_op = Some("checksum mismatch for x".into());
+        app.perform(op, &mut b);
+        assert!(matches!(app.update, UpdateState::Checked(_)));
+        assert_eq!(
+            app.log.last().unwrap().text,
+            "error: checksum mismatch for x"
+        );
+        assert_eq!(app.log.last().unwrap().kind, MsgKind::Error);
+    }
+
+    #[test]
+    fn update_check_error_is_shown_and_retried() {
+        let (mut app, mut b) = update_app(Err("GET …/releases/latest: connection refused".into()));
+        assert_eq!(
+            app.update,
+            UpdateState::Failed("GET …/releases/latest: connection refused".into())
+        );
+        assert_eq!(app.log.last().unwrap().kind, MsgKind::Error);
+        assert!(!app.quit);
+        app.on_key(key('i'));
+        assert!(app.modal.is_none(), "nothing to install");
+        assert_eq!(
+            app.on_key(key('r')),
+            Some(Op::UpdateCheck),
+            "r checks again"
+        );
+        b.update = Ok(UpdateInfo::fake("0.1.4", "v0.1.4", false));
+        app.perform(Op::UpdateCheck, &mut b);
+        assert!(matches!(app.update, UpdateState::Checked(_)));
+        app.on_key(code(KeyCode::Esc));
+        assert_eq!(app.panel, None);
     }
 
     #[test]

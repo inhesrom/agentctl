@@ -298,7 +298,7 @@ fn main() {
         Cmd::Paseo { cmd } => run_paseo(cmd).map(|_| 0),
         #[cfg(feature = "tui")]
         Cmd::Tui => tui::run(),
-        Cmd::Update { check, force } => update::update(check, force).map(|_| 0),
+        Cmd::Update { check, force } => update::update(check, force, &mut ui::Cli).map(|_| 0),
         Cmd::Probe {
             tool,
             provider,

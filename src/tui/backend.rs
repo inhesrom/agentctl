@@ -7,6 +7,7 @@ use crate::render::{self, Snapshot};
 use crate::store::Store;
 use crate::tools::{ALL_TOOLS, Homes, Slot, Tool};
 use crate::ui::Sink;
+use crate::update::UpdateInfo;
 use anyhow::Result;
 
 /// Every method opens the store only for the duration of the call, so CLI commands run next to
@@ -40,6 +41,10 @@ pub trait Backend {
     fn paseo_sync(&mut self, sink: &mut dyn Sink) -> Result<()>;
     /// `agentctl paseo off`
     fn paseo_off(&mut self, sink: &mut dyn Sink) -> Result<()>;
+    /// `agentctl update --check` (talks to GitHub)
+    fn update_check(&mut self) -> Result<UpdateInfo>;
+    /// `agentctl update [--force]`: download, verify and replace this binary.
+    fn update_install(&mut self, info: &UpdateInfo, sink: &mut dyn Sink) -> Result<()>;
 }
 
 pub struct Real;
@@ -96,6 +101,14 @@ impl Backend for Real {
     fn paseo_off(&mut self, sink: &mut dyn Sink) -> Result<()> {
         crate::paseo::off_cmd(sink)
     }
+
+    fn update_check(&mut self) -> Result<UpdateInfo> {
+        crate::update::check()
+    }
+
+    fn update_install(&mut self, info: &UpdateInfo, sink: &mut dyn Sink) -> Result<()> {
+        crate::update::install(info, sink)
+    }
 }
 
 #[cfg(test)]
@@ -109,7 +122,6 @@ pub mod fake {
     /// Records calls; returns canned data. `say` lines are sent to the sink by every operation;
     /// `ask` questions are asked (answers recorded in `answers`); `fail` makes `snapshot` fail and
     /// `fail_op` every other call.
-    #[derive(Default)]
     pub struct Fake {
         pub snap: Snapshot,
         pub fail: Option<String>,
@@ -121,6 +133,25 @@ pub mod fake {
         /// Exit status `exec` reports.
         pub exit: i32,
         pub paseo: PaseoInfo,
+        /// What `update_check` returns.
+        pub update: Result<UpdateInfo, String>,
+    }
+
+    impl Default for Fake {
+        fn default() -> Self {
+            Fake {
+                snap: Snapshot::default(),
+                fail: None,
+                fail_op: None,
+                calls: vec![],
+                say: vec![],
+                ask: None,
+                answers: vec![],
+                exit: 0,
+                paseo: PaseoInfo::default(),
+                update: Ok(UpdateInfo::fake("0.1.4", "v0.1.4", false)),
+            }
+        }
     }
 
     impl Default for PaseoInfo {
@@ -213,6 +244,13 @@ pub mod fake {
         }
         fn paseo_off(&mut self, sink: &mut dyn Sink) -> Result<()> {
             self.op("paseo off".into(), sink)
+        }
+        fn update_check(&mut self) -> Result<UpdateInfo> {
+            self.calls.push("update check".into());
+            self.update.clone().map_err(|e| anyhow::anyhow!("{e}"))
+        }
+        fn update_install(&mut self, info: &UpdateInfo, sink: &mut dyn Sink) -> Result<()> {
+            self.op(format!("update install {}", info.tag), sink)
         }
     }
 
