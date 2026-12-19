@@ -212,8 +212,8 @@ fn run_tool(tool: Tool, cmd: ToolCmd) -> Result<i32> {
         ToolCmd::List { provider, json } => ops::list(Some(tool), provider, json)?,
         ToolCmd::Switch { target, provider } => ops::switch(tool, &target, provider, &mut ui::Cli)?,
         ToolCmd::Status { json } => ops::status(Some(tool), json)?,
-        ToolCmd::Remove { target, yes } => ops::remove(tool, &target, yes)?,
-        ToolCmd::Rename { from, to } => ops::rename(tool, &from, &to)?,
+        ToolCmd::Remove { target, yes } => ops::remove(tool, &target, yes, &mut ui::Cli)?,
+        ToolCmd::Rename { from, to } => ops::rename(tool, &from, &to, &mut ui::Cli)?,
         ToolCmd::Exec {
             target,
             provider,

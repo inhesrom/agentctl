@@ -40,6 +40,17 @@ pub enum Op {
         force: bool,
         answer: Option<bool>,
     },
+    Rename {
+        tool: Tool,
+        id: u32,
+        from: String,
+        to: String,
+    },
+    Remove {
+        tool: Tool,
+        id: u32,
+        name: String,
+    },
 }
 
 /// ` -p <provider>` for pi slots.
@@ -57,6 +68,8 @@ impl Op {
             Op::Refresh => "Loading accounts…",
             Op::Switch { .. } => "Switching…",
             Op::Save { .. } => "Saving…",
+            Op::Rename { .. } => "Renaming…",
+            Op::Remove { .. } => "Removing…",
         }
     }
     /// The equivalent command line, logged in the message area.
@@ -72,6 +85,10 @@ impl Op {
                 provider_flag(slot),
                 if *force { " --force" } else { "" }
             )),
+            Op::Rename { tool, from, to, .. } => {
+                Some(format!("agentctl {tool} rename {from} {to}"))
+            }
+            Op::Remove { tool, name, .. } => Some(format!("agentctl {tool} remove {name} --yes")),
         }
     }
 }
@@ -107,6 +124,8 @@ pub struct Confirm {
 pub enum PromptFor {
     /// Save the live login of `slot`; `live` is the saved account it already belongs to.
     Save { slot: Slot, live: Option<u32> },
+    /// Rename account `id`.
+    Rename { tool: Tool, id: u32, from: String },
 }
 
 /// A one-line text prompt.
@@ -126,12 +145,6 @@ pub struct Prompt {
 pub enum Modal {
     Confirm(Confirm),
     Prompt(Prompt),
-}
-
-fn validate(purpose: &PromptFor, text: &str) -> Result<(), String> {
-    match purpose {
-        PromptFor::Save { .. } => crate::store::valid_name(text).map_err(|e| e.to_string()),
-    }
 }
 
 /// One key binding, for the footer and the help overlay.
@@ -154,6 +167,8 @@ pub const BINDINGS: &[Binding] = &[
     bind("↑↓", "move", false),
     bind("⏎", "switch", true),
     bind("a", "save login", true),
+    bind("e", "rename", true),
+    bind("d", "remove", true),
     bind("tab 1-4", "tool tab", false),
     bind("f", "pi provider filter", false),
     bind("r", "refresh", true),
@@ -377,10 +392,84 @@ impl App {
         }));
     }
 
+    /// Why `text` cannot be used for the prompt's purpose.
+    fn validate(&self, purpose: &PromptFor, text: &str) -> Result<(), String> {
+        match purpose {
+            PromptFor::Save { .. } => crate::store::valid_name(text).map_err(|e| e.to_string()),
+            PromptFor::Rename { tool, id, .. } => {
+                crate::store::valid_name(text).map_err(|e| e.to_string())?;
+                match self
+                    .snap
+                    .tools
+                    .iter()
+                    .flat_map(|t| &t.accounts)
+                    .find(|(a, _)| a.tool == *tool && a.name == text && a.id != *id)
+                {
+                    Some((other, _)) => Err(format!(
+                        "name '{text}' is already used by {tool} account id {}",
+                        other.id
+                    )),
+                    None => Ok(()),
+                }
+            }
+        }
+    }
+
+    /// The saved account on the selected row, or a message saying there is none.
+    fn selected_account(&mut self, what: &str) -> Option<Account> {
+        match self.selected_row().map(|r| r.kind) {
+            Some(RowKind::Account(a, _)) => Some(a),
+            _ => {
+                self.say(MsgKind::Warn, format!("Select a saved account to {what}."));
+                None
+            }
+        }
+    }
+
+    /// `e`: rename the selected account.
+    fn on_rename(&mut self) {
+        let Some(a) = self.selected_account("rename") else {
+            return;
+        };
+        self.modal = Some(Modal::Prompt(Prompt {
+            title: format!(" Rename {} account ", a.tool),
+            label: format!("New name for {} account {}:", a.tool, label(&a)),
+            input: Input::new(&a.name),
+            purpose: PromptFor::Rename {
+                tool: a.tool,
+                id: a.id,
+                from: a.name.clone(),
+            },
+            error: None,
+            submit: "rename",
+        }));
+    }
+
+    /// `d`: remove the selected account after confirmation.
+    fn on_remove(&mut self) {
+        let Some(a) = self.selected_account("remove") else {
+            return;
+        };
+        self.modal = Some(Modal::Confirm(Confirm {
+            question: format!(
+                "Remove saved {} account {}? Its saved credential and profile home are deleted; \
+                 the live login is not changed.",
+                a.tool,
+                label(&a)
+            ),
+            yes: Op::Remove {
+                tool: a.tool,
+                id: a.id,
+                name: a.name.clone(),
+            },
+            no: None,
+        }));
+    }
+
     /// Enter in a prompt: validate, then run (or confirm) the operation.
     fn submit(&mut self, p: Prompt) -> Option<Op> {
         let text = p.input.text();
-        if let Err(e) = validate(&p.purpose, &text) {
+        if let Err(e) = self.validate(&p.purpose, &text) {
             self.modal = Some(Modal::Prompt(Prompt {
                 error: Some(e),
                 ..p
@@ -421,6 +510,18 @@ impl App {
                     }
                     _ => self.guarded(&slot, |answer| op(false, answer)),
                 }
+            }
+            PromptFor::Rename { tool, id, from } => {
+                if text == from {
+                    self.say(MsgKind::Info, "Name unchanged.");
+                    return None;
+                }
+                Some(Op::Rename {
+                    tool,
+                    id,
+                    from,
+                    to: text,
+                })
             }
         }
     }
@@ -468,7 +569,7 @@ impl App {
                     p.error = if text.is_empty() {
                         None
                     } else {
-                        validate(&p.purpose, &text).err()
+                        self.validate(&p.purpose, &text).err()
                     };
                     self.modal = Some(Modal::Prompt(p));
                     None
@@ -638,6 +739,8 @@ impl App {
             KeyCode::Char('r') => return Some(Op::Refresh),
             KeyCode::Enter => return self.on_enter(),
             KeyCode::Char('a') => self.on_save(),
+            KeyCode::Char('e') => self.on_rename(),
+            KeyCode::Char('d') => self.on_remove(),
             KeyCode::Char('[') => {
                 self.log_scroll = (self.log_scroll + 1).min(self.log.len().saturating_sub(1))
             }
@@ -676,6 +779,18 @@ impl App {
                 if ok {
                     self.select_account(slot.tool, &name);
                 }
+            }
+            Op::Rename { tool, id, to, .. } => {
+                let mut sink = Collect::default();
+                let r = backend.rename(tool, id, &to, &mut sink);
+                self.finish(sink, None, r);
+                self.reload(backend);
+            }
+            Op::Remove { tool, id, .. } => {
+                let mut sink = Collect::default();
+                let r = backend.remove(tool, id, &mut sink);
+                self.finish(sink, None, r);
+                self.reload(backend);
             }
         }
     }
@@ -1166,6 +1281,137 @@ pub(crate) mod tests {
         assert_eq!(app.on_key(code(KeyCode::Esc)), None);
         assert!(app.modal.is_none() && !app.quit);
         assert_eq!(b.calls, ["snapshot"]);
+    }
+
+    #[test]
+    fn rename_prefills_and_validates() {
+        let (mut app, mut b) = loaded();
+        select(&mut app, "personal");
+        app.on_key(key('e'));
+        let p = prompt(&app);
+        assert_eq!(
+            p.input.text(),
+            "personal",
+            "prefilled with the current name"
+        );
+        assert!(p.label.contains("'personal' (id 2,"), "{}", p.label);
+
+        // taken by another claude account: same wording as the CLI, refused on Enter
+        app.on_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        type_text(&mut app, "work");
+        assert_eq!(
+            prompt(&app).error.as_deref(),
+            Some("name 'work' is already used by claude account id 1")
+        );
+        assert_eq!(app.on_key(code(KeyCode::Enter)), None);
+        assert!(app.modal.is_some());
+        // a name used by another tool is fine
+        app.on_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        type_text(&mut app, "gpt");
+        assert_eq!(prompt(&app).error, None);
+        app.on_key(code(KeyCode::Backspace));
+        type_text(&mut app, "!");
+        assert!(
+            prompt(&app)
+                .error
+                .as_deref()
+                .unwrap()
+                .starts_with("invalid name 'gp!'")
+        );
+        app.on_key(code(KeyCode::Backspace));
+        type_text(&mut app, "s");
+
+        let op = app.on_key(code(KeyCode::Enter)).expect("rename op");
+        assert_eq!(
+            op,
+            Op::Rename {
+                tool: Tool::Claude,
+                id: 2,
+                from: "personal".into(),
+                to: "gps".into()
+            }
+        );
+        b.say = vec![(
+            Level::Info,
+            "Paseo providers: 1 updated (Paseo reloaded)".into(),
+        )];
+        app.perform(op, &mut b);
+        assert_eq!(b.calls[1], "rename claude 2 gps");
+        assert_eq!(
+            log_of(&app),
+            [
+                (
+                    MsgKind::Command,
+                    "› agentctl claude rename personal gps".into()
+                ),
+                (
+                    MsgKind::Info,
+                    "Paseo providers: 1 updated (Paseo reloaded)".into()
+                ),
+            ]
+        );
+
+        // unchanged name: nothing runs
+        app.on_key(key('e'));
+        assert_eq!(app.on_key(code(KeyCode::Enter)), None);
+        assert_eq!(app.log.last().unwrap().text, "Name unchanged.");
+    }
+
+    #[test]
+    fn remove_asks_and_cancel_does_nothing() {
+        let (mut app, b) = loaded();
+        select(&mut app, "gpt");
+        assert_eq!(app.on_key(key('d')), None);
+        let Some(Modal::Confirm(c)) = &app.modal else {
+            panic!("confirm expected")
+        };
+        assert!(
+            c.question
+                .starts_with("Remove saved pi account 'gpt' (id 3,")
+                && c.question.ends_with("the live login is not changed."),
+            "{}",
+            c.question
+        );
+        assert_eq!(app.on_key(key('n')), None);
+        assert!(app.modal.is_none());
+        app.on_key(key('d'));
+        assert_eq!(app.on_key(code(KeyCode::Esc)), None);
+        assert!(app.modal.is_none() && !app.quit);
+        assert_eq!(b.calls, ["snapshot"], "nothing ran");
+    }
+
+    #[test]
+    fn remove_confirmed_runs_with_yes() {
+        let (mut app, mut b) = loaded();
+        select(&mut app, "gpt");
+        app.on_key(key('d'));
+        let op = app.on_key(key('y')).expect("remove op");
+        assert_eq!(
+            op,
+            Op::Remove {
+                tool: Tool::Pi,
+                id: 3,
+                name: "gpt".into()
+            }
+        );
+        b.say = vec![(Level::Info, "Removed pi account 'gpt'".into())];
+        b.snap.tools[2].accounts.retain(|(a, _)| a.id != 3);
+        app.perform(op, &mut b);
+        assert_eq!(b.calls, ["snapshot", "remove pi 3", "snapshot"]);
+        assert_eq!(app.log[0].text, "› agentctl pi remove gpt --yes");
+        assert_eq!(app.log[1].text, "Removed pi account 'gpt'");
+        assert!(!names(&app).contains(&"gpt".to_string()));
+    }
+
+    #[test]
+    fn rename_and_remove_need_an_account_row() {
+        let (mut app, _) = loaded();
+        select(&mut app, "none:codex");
+        for k in ['e', 'd'] {
+            app.on_key(key(k));
+            assert!(app.modal.is_none());
+            assert_eq!(app.log.last().unwrap().kind, MsgKind::Warn);
+        }
     }
 
     #[test]

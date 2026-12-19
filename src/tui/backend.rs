@@ -16,6 +16,10 @@ pub trait Backend {
     fn switch(&mut self, tool: Tool, id: u32, sink: &mut dyn Sink) -> Result<()>;
     /// `agentctl <tool> save <name> [-p <provider>] [--force]`: save the live login of `slot`.
     fn save(&mut self, slot: &Slot, name: &str, force: bool, sink: &mut dyn Sink) -> Result<()>;
+    /// `agentctl <tool> rename <id> <to>`
+    fn rename(&mut self, tool: Tool, id: u32, to: &str, sink: &mut dyn Sink) -> Result<()>;
+    /// `agentctl <tool> remove <id> --yes` (the TUI asks first)
+    fn remove(&mut self, tool: Tool, id: u32, sink: &mut dyn Sink) -> Result<()>;
 }
 
 pub struct Real;
@@ -36,6 +40,14 @@ impl Backend for Real {
 
     fn save(&mut self, slot: &Slot, name: &str, force: bool, sink: &mut dyn Sink) -> Result<()> {
         crate::ops::save(slot.tool, name, slot.provider.clone(), force, sink)
+    }
+
+    fn rename(&mut self, tool: Tool, id: u32, to: &str, sink: &mut dyn Sink) -> Result<()> {
+        crate::ops::rename(tool, &id.to_string(), to, sink)
+    }
+
+    fn remove(&mut self, tool: Tool, id: u32, sink: &mut dyn Sink) -> Result<()> {
+        crate::ops::remove(tool, &id.to_string(), true, sink)
     }
 }
 
@@ -100,6 +112,12 @@ pub mod fake {
             sink: &mut dyn Sink,
         ) -> Result<()> {
             self.op(format!("save {} {name} force={force}", slot.key()), sink)
+        }
+        fn rename(&mut self, tool: Tool, id: u32, to: &str, sink: &mut dyn Sink) -> Result<()> {
+            self.op(format!("rename {tool} {id} {to}"), sink)
+        }
+        fn remove(&mut self, tool: Tool, id: u32, sink: &mut dyn Sink) -> Result<()> {
+            self.op(format!("remove {tool} {id}"), sink)
         }
     }
 

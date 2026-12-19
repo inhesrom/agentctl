@@ -3,7 +3,7 @@
 use crate::fsutil::to_pretty;
 use crate::store::{Account, LastWrite, Store, valid_name};
 use crate::tools::{self, ALL_TOOLS, Homes, Meta, Slot, Tool, fingerprint};
-use crate::ui::{self, Sink};
+use crate::ui::Sink;
 use anyhow::{Result, bail};
 use serde_json::Value;
 use std::io::IsTerminal;
@@ -379,18 +379,18 @@ pub fn switch_in(
     Ok(())
 }
 
-pub fn remove(tool: Tool, target: &str, yes: bool) -> Result<()> {
+pub fn remove(tool: Tool, target: &str, yes: bool, sink: &mut dyn Sink) -> Result<()> {
     let mut store = Store::open()?;
     let acct = store.resolve(tool, target, None)?;
     if !yes {
         if !std::io::stdin().is_terminal() {
             bail!("refusing to remove without confirmation; pass --yes");
         }
-        if !ui::Cli.confirm(&format!(
+        if !sink.confirm(&format!(
             "Remove saved {tool} account {}? (the live login is not changed)",
             label(&acct)
         ))? {
-            println!("Cancelled.");
+            sink.info("Cancelled.".into());
             return Ok(());
         }
     }
@@ -399,13 +399,13 @@ pub fn remove(tool: Tool, target: &str, yes: bool) -> Result<()> {
         let _ = crate::keychain::delete(&crate::keychain::service_name(Some(profile.as_os_str())));
     }
     store.remove(acct.id)?;
-    crate::paseo::auto(&mut store, &Homes::native()?, &mut ui::Cli);
+    crate::paseo::auto(&mut store, &Homes::native()?, sink);
     store.save()?;
-    println!("Removed {tool} account '{}'", acct.name);
+    sink.info(format!("Removed {tool} account '{}'", acct.name));
     Ok(())
 }
 
-pub fn rename(tool: Tool, from: &str, to: &str) -> Result<()> {
+pub fn rename(tool: Tool, from: &str, to: &str, sink: &mut dyn Sink) -> Result<()> {
     valid_name(to)?;
     let mut store = Store::open()?;
     let acct = store.resolve(tool, from, None)?;
@@ -418,12 +418,12 @@ pub fn rename(tool: Tool, from: &str, to: &str) -> Result<()> {
         );
     }
     store.get_mut(acct.id).expect("exists").name = to.to_string();
-    crate::paseo::auto(&mut store, &Homes::native()?, &mut ui::Cli);
+    crate::paseo::auto(&mut store, &Homes::native()?, sink);
     store.save()?;
-    println!(
+    sink.info(format!(
         "Renamed {tool} account {} '{}' -> '{to}'",
         acct.id, acct.name
-    );
+    ));
     Ok(())
 }
 
