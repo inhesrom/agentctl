@@ -14,6 +14,7 @@ use crate::exec::link_shared;
 use crate::fsutil::{self, read_json, write_json};
 use crate::store::{Account, Store};
 use crate::tools::{self, Homes, Slot, Tool, fingerprint, freshness, no_backup};
+use crate::ui::Sink;
 use anyhow::{Context, Result};
 use serde_json::{Map, Value};
 
@@ -47,24 +48,34 @@ fn pick(tool: Tool, base: Option<&str>, profile: &Value, other: &Value) -> Pick 
 }
 
 /// Create the profile home if needed and make its credentials current. Returns the profile homes.
-pub fn prepare(store: &mut Store, native: &Homes, acct: &Account) -> Result<Homes> {
+pub fn prepare(
+    store: &mut Store,
+    native: &Homes,
+    acct: &Account,
+    sink: &mut dyn Sink,
+) -> Result<Homes> {
     let dir = store.profile_dir(acct.id);
     fsutil::ensure_private_dir(&dir)?;
     let ph = native.with_home(acct.tool, &dir);
-    link_shared(acct.tool, native.home_of(acct.tool), &dir)?;
+    link_shared(acct.tool, native.home_of(acct.tool), &dir, sink)?;
     if acct.tool == Tool::Claude && !ph.claude_json.exists() {
         // Start from the user's global config (projects, MCP servers, onboarding state); the
         // account's own oauthAccount is swapped in by write_live.
         let g = read_json(&native.claude_json)?.unwrap_or_else(|| Value::Object(Map::new()));
         write_json(&ph.claude_json, &g, true)?;
     }
-    reconcile(store, native, &ph, acct.id)?;
+    reconcile(store, native, &ph, acct.id, sink)?;
     Ok(ph)
 }
 
 /// Reconcile an existing profile home with the store (and, for pi, the other provider entries
 /// with the default auth.json). No-op if the profile does not exist.
-pub fn reconcile_existing(store: &mut Store, native: &Homes, id: u32) -> Result<()> {
+pub fn reconcile_existing(
+    store: &mut Store,
+    native: &Homes,
+    id: u32,
+    sink: &mut dyn Sink,
+) -> Result<()> {
     let Some(acct) = store.get(id) else {
         return Ok(());
     };
@@ -73,10 +84,16 @@ pub fn reconcile_existing(store: &mut Store, native: &Homes, id: u32) -> Result<
         return Ok(());
     }
     let ph = native.with_home(acct.tool, &dir);
-    reconcile(store, native, &ph, id)
+    reconcile(store, native, &ph, id, sink)
 }
 
-fn reconcile(store: &mut Store, native: &Homes, ph: &Homes, id: u32) -> Result<()> {
+fn reconcile(
+    store: &mut Store,
+    native: &Homes,
+    ph: &Homes,
+    id: u32,
+    sink: &mut dyn Sink,
+) -> Result<()> {
     let acct = store.get(id).context("account vanished")?.clone();
     let slot = acct.slot();
     let saved = store.read_secret(id)?;
@@ -96,14 +113,14 @@ fn reconcile(store: &mut Store, native: &Homes, ph: &Homes, id: u32) -> Result<(
                             &format!("profile-{id}-other-account"),
                             &fsutil::to_pretty(&current),
                         )?;
-                        eprintln!(
+                        sink.warn(format!(
                             "warning: the profile of '{}' was logged into a different account ({}); \
                              restored '{}' (the other login was kept at {})",
                             acct.name,
                             meta.email.as_deref().unwrap_or("unknown"),
                             acct.name,
                             kept.display()
-                        );
+                        ));
                         write_profile(ph, &slot, &saved)?;
                     }
                     _ => {
@@ -135,7 +152,7 @@ fn carry_to_default(
     id: u32,
     current: &Value,
 ) -> Result<()> {
-    let Some(live) = crate::ops::inspect_live(store, native, slot, true, false)? else {
+    let Some(live) = crate::ops::inspect_live(store, native, slot, true, None)? else {
         return Ok(());
     };
     if live.account != Some(id) || live.fp == fingerprint(current) {

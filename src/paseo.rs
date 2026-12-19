@@ -8,6 +8,7 @@
 use crate::fsutil::{read_json, write_json};
 use crate::store::{Account, Store};
 use crate::tools::{Homes, Tool};
+use crate::ui::Sink;
 use anyhow::{Context, Result, bail};
 use serde_json::{Map, Value, json};
 use std::path::PathBuf;
@@ -100,18 +101,18 @@ fn providers_mut(cfg: &mut Value) -> Result<&mut Map<String, Value>> {
 
 /// Write one provider entry per saved account (creating/refreshing profile homes) and remove
 /// entries of accounts that no longer exist.
-pub fn sync(store: &mut Store, native: &Homes) -> Result<Report> {
+pub fn sync(store: &mut Store, native: &Homes, sink: &mut dyn Sink) -> Result<Report> {
     let (path, mut cfg) = load_config()?;
     // Pull refreshes of the active logins into the store first, so profiles get current tokens.
     for tool in crate::tools::ALL_TOOLS {
         for slot in crate::tools::live_slots(native, tool)? {
-            crate::ops::inspect_live(store, native, &slot, true, true)?;
+            crate::ops::inspect_live(store, native, &slot, true, Some(&mut *sink))?;
         }
     }
     let accounts: Vec<Account> = store.state.accounts.clone();
     let mut wanted = Map::new();
     for a in &accounts {
-        crate::profile::prepare(store, native, a)?;
+        crate::profile::prepare(store, native, a, sink)?;
         wanted.insert(provider_id(a), entry(a, &store.profile_dir(a.id)));
     }
 
@@ -222,16 +223,16 @@ pub fn describe(r: &Report) -> String {
 }
 
 /// Keep Paseo in step after an account change, when Paseo is installed. Never fails the caller.
-pub fn auto(store: &mut Store, native: &Homes) {
+pub fn auto(store: &mut Store, native: &Homes, sink: &mut dyn Sink) {
     if !auto_enabled(store) {
         return;
     }
-    match sync(store, native) {
-        Ok(r) if r.added + r.updated + r.removed > 0 => println!("{}", describe(&r)),
+    match sync(store, native, sink) {
+        Ok(r) if r.added + r.updated + r.removed > 0 => sink.info(describe(&r)),
         Ok(_) => {}
-        Err(e) => eprintln!(
+        Err(e) => sink.warn(format!(
             "warning: could not update Paseo providers: {e:#} (run `agentctl paseo sync`)"
-        ),
+        )),
     }
 }
 

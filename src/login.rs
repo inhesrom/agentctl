@@ -209,7 +209,7 @@ pub fn login(tool: Tool, name: &str, opts: LoginOpts) -> Result<i32> {
     };
 
     // If this account is the one currently active, give the default login the fresh tokens too.
-    let live_is_this = crate::ops::inspect_live(&mut store, &native, &slot, true, false)?
+    let live_is_this = crate::ops::inspect_live(&mut store, &native, &slot, true, None)?
         .is_some_and(|i| i.account == Some(id));
     if live_is_this && !opts.switch {
         tools::write_live(&native, &slot, &value, &mut |loc, bytes| {
@@ -224,13 +224,13 @@ pub fn login(tool: Tool, name: &str, opts: LoginOpts) -> Result<i32> {
         );
         println!("It is the active {slot} login, so that was refreshed too.");
     }
-    crate::paseo::auto(&mut store, &native);
+    crate::paseo::auto(&mut store, &native, &mut crate::ui::Cli);
     store.save()?;
     drop(store);
     drop(temp);
 
     if opts.switch {
-        crate::ops::switch(tool, &id.to_string(), provider)?;
+        crate::ops::switch(tool, &id.to_string(), provider, &mut crate::ui::Cli)?;
     } else if !live_is_this {
         println!("Use it with: agentctl {tool} switch {name}   (or: agentctl {tool} exec {name})");
     }

@@ -1,6 +1,6 @@
 //! Rendering. Pure function of `App`; tested against ratatui's `TestBackend`.
 
-use super::app::{App, BINDINGS, RowKind, RowView, TABS};
+use super::app::{App, BINDINGS, Modal, MsgKind, RowKind, RowView, TABS};
 use crate::render::{State, UNVERIFIED_NOTE, not_logged_in_hint, plan_label};
 use crate::tools::{Meta, Tool};
 use ratatui::Frame;
@@ -20,10 +20,11 @@ pub fn tilde(p: &std::path::Path) -> String {
 }
 
 pub fn draw(f: &mut Frame, app: &App) {
-    let [header, tabs, body, footer] = Layout::vertical([
+    let [header, tabs, body, messages, footer] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Length(1),
         Constraint::Min(0),
+        Constraint::Length(MESSAGE_LINES + 2),
         Constraint::Length(1),
     ])
     .areas(f.area());
@@ -33,10 +34,99 @@ pub fn draw(f: &mut Frame, app: &App) {
         Layout::horizontal([Constraint::Percentage(62), Constraint::Percentage(38)]).areas(body);
     draw_accounts(f, app, list);
     draw_details(f, app, details);
+    draw_messages(f, app, messages);
     f.render_widget(footer_line(app), footer);
+    if let Some(m) = &app.modal {
+        draw_modal(f, m);
+    }
     if app.help {
         draw_help(f);
     }
+}
+
+/// Text lines of the message area (without its border).
+const MESSAGE_LINES: u16 = 4;
+
+fn msg_style(kind: MsgKind) -> Style {
+    match kind {
+        MsgKind::Command => Style::new().dim(),
+        MsgKind::Info => Style::new(),
+        MsgKind::Warn => Style::new().fg(Color::Yellow),
+        MsgKind::Error => Style::new().fg(Color::Red).bold(),
+    }
+}
+
+/// Rows `text` takes when wrapped at `width` columns.
+fn wrapped_rows(text: &str, width: u16) -> usize {
+    let w = Span::raw(text).width().max(1);
+    w.div_ceil(width.max(1) as usize)
+}
+
+/// Split `text` into rows of at most `width` characters (exact, unlike word wrapping, so the
+/// message area can keep the newest line in view).
+fn hard_wrap(text: &str, width: u16) -> Vec<String> {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.is_empty() {
+        return vec![String::new()];
+    }
+    chars
+        .chunks(width.max(1) as usize)
+        .map(|c| c.iter().collect())
+        .collect()
+}
+
+fn draw_messages(f: &mut Frame, app: &App, area: Rect) {
+    let end = app.log.len() - app.log_scroll.min(app.log.len());
+    let mut title = vec![Span::raw(" Messages ")];
+    if app.log_scroll > 0 {
+        title.push(Span::raw(format!("(↑{} — ] for newer) ", app.log_scroll)).dim());
+    }
+    let block = Block::bordered().title(Line::from(title));
+    let inner = block.inner(area);
+    let mut lines: Vec<Line> = app.log[..end]
+        .iter()
+        .flat_map(|m| {
+            hard_wrap(&m.text, inner.width)
+                .into_iter()
+                .map(|t| Line::styled(t, msg_style(m.kind)))
+        })
+        .collect();
+    // Newest at the bottom.
+    let keep = lines.len().saturating_sub(inner.height as usize);
+    lines.drain(..keep);
+    f.render_widget(Paragraph::new(lines).block(block), area);
+}
+
+fn draw_modal(f: &mut Frame, m: &Modal) {
+    let Modal::Confirm(c) = m;
+    let mut lines = vec![Line::from(c.question.clone()), Line::default()];
+    lines.push(Line::from(vec![
+        Span::raw("y").bold(),
+        Span::raw(" yes   ").dim(),
+        Span::raw("n").bold(),
+        Span::raw(if c.no.is_some() {
+            " no   "
+        } else {
+            " cancel   "
+        })
+        .dim(),
+        Span::raw("esc").bold(),
+        Span::raw(" cancel").dim(),
+    ]));
+    let w = 64.min(f.area().width);
+    let h: u16 = lines
+        .iter()
+        .map(|l| wrapped_rows(&l.to_string(), w - 2) as u16)
+        .sum::<u16>()
+        + 2;
+    let area = centered(f.area(), w, h);
+    f.render_widget(Clear, area);
+    f.render_widget(
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .block(Block::bordered().title(" Confirm ").fg(Color::Yellow)),
+        area,
+    );
 }
 
 fn header_line(app: &App) -> Line<'static> {
@@ -331,7 +421,7 @@ fn draw_help(f: &mut Frame) {
 pub(crate) mod tests {
     use super::*;
     use crate::tui::app::tests::{code, key, loaded};
-    use crate::tui::app::{App, Header};
+    use crate::tui::app::{App, Header, MsgKind};
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use ratatui::crossterm::event::KeyCode;
@@ -406,7 +496,7 @@ pub(crate) mod tests {
     #[test]
     fn marks_and_rows() {
         let (a, _) = loaded();
-        let s = render(&a, 140, 16);
+        let s = render(&a, 140, 22);
         let row = |n| line_with(&s, n);
         assert!(
             row("work").contains("claude") && row("work").contains("●"),
@@ -425,7 +515,7 @@ pub(crate) mod tests {
     #[test]
     fn details_follow_selection() {
         let (mut a, _) = loaded();
-        let s = render(&a, 140, 20);
+        let s = render(&a, 140, 26);
         assert!(s.contains("active login"), "{s}");
         assert!(
             s.contains("/tmp/store/profiles/1") || s.contains("profiles/1"),
@@ -436,17 +526,17 @@ pub(crate) mod tests {
             "legend shown when something is unverified:\n{s}"
         );
         a.on_key(key('j'));
-        assert!(render(&a, 140, 20).contains("saved, not active"));
+        assert!(render(&a, 140, 26).contains("saved, not active"));
         a.on_key(key('j'));
-        let s = render(&a, 140, 20);
+        let s = render(&a, 140, 26);
         assert!(s.contains("codex — not logged in"), "{s}");
         assert!(s.contains("/h/.codex/auth.json"), "{s}");
         a.on_key(code(KeyCode::End));
-        let s = render(&a, 140, 20);
+        let s = render(&a, 140, 26);
         assert!(s.contains("Live login, not saved"), "{s}");
         assert!(s.contains("agentctl pi save <name> -p zai"), "{s}");
         a.on_key(key('k'));
-        assert!(render(&a, 140, 20).contains("probably active (unverified)"));
+        assert!(render(&a, 140, 26).contains("probably active (unverified)"));
     }
 
     #[test]
@@ -457,6 +547,65 @@ pub(crate) mod tests {
         let s = render(&a, 140, 16);
         assert!(s.contains("pi provider anthropic"), "{s}");
         assert!(s.contains("claude-a") && !s.contains("gpt@") && !s.contains("work@"));
+    }
+
+    /// The colour of the first cell of the line containing `needle`.
+    fn fg_of(app: &App, w: u16, h: u16, needle: &str) -> Option<Color> {
+        let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
+        t.draw(|f| draw(f, app)).unwrap();
+        let buf = t.backend().buffer().clone();
+        let text = render(app, w, h);
+        let (y, line) = text.lines().enumerate().find(|(_, l)| l.contains(needle))?;
+        let x = line[..line.find(needle)?].chars().count() as u16;
+        buf[(x, y as u16)].fg.into()
+    }
+
+    #[test]
+    fn messages_newest_at_bottom_with_colours() {
+        let (mut a, _) = loaded();
+        for i in 0..6 {
+            a.say(MsgKind::Info, format!("line {i}"));
+        }
+        a.say(MsgKind::Warn, "warning: careful");
+        a.say(MsgKind::Error, "error: it broke");
+        let s = render(&a, 120, 24);
+        assert!(
+            s.contains("error: it broke") && s.contains("warning: careful"),
+            "{s}"
+        );
+        assert!(
+            s.contains("line 5") && !s.contains("line 3"),
+            "only the newest fit:\n{s}"
+        );
+        assert_eq!(fg_of(&a, 120, 24, "error: it broke"), Some(Color::Red));
+        assert_eq!(fg_of(&a, 120, 24, "warning: careful"), Some(Color::Yellow));
+
+        a.on_key(key('['));
+        a.on_key(key('['));
+        let s = render(&a, 120, 24);
+        assert!(
+            !s.contains("error: it broke") && s.contains("line 3"),
+            "{s}"
+        );
+        assert!(s.contains("] for newer"), "{s}");
+
+        // long lines wrap and the newest row stays visible
+        a.say(MsgKind::Info, format!("{}END", "x".repeat(300)));
+        assert!(render(&a, 120, 24).contains("END"));
+    }
+
+    #[test]
+    fn confirm_modal_renders_question_and_keys() {
+        let (mut a, _) = loaded();
+        a.selected = 4; // claude-a, unverified
+        a.on_key(code(KeyCode::Enter));
+        let s = render(&a, 120, 30);
+        assert!(s.contains("Confirm"), "{s}");
+        assert!(s.contains("login changed since agentctl set it"), "{s}");
+        assert!(
+            s.contains("y yes") && s.contains("n no") && s.contains("esc cancel"),
+            "{s}"
+        );
     }
 
     #[test]

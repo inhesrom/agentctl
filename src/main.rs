@@ -13,6 +13,7 @@ mod store;
 mod tools;
 #[cfg(feature = "tui")]
 mod tui;
+mod ui;
 mod update;
 
 use anyhow::Result;
@@ -209,7 +210,7 @@ fn run_tool(tool: Tool, cmd: ToolCmd) -> Result<i32> {
             force,
         } => ops::save(tool, &name, provider, force)?,
         ToolCmd::List { provider, json } => ops::list(Some(tool), provider, json)?,
-        ToolCmd::Switch { target, provider } => ops::switch(tool, &target, provider)?,
+        ToolCmd::Switch { target, provider } => ops::switch(tool, &target, provider, &mut ui::Cli)?,
         ToolCmd::Status { json } => ops::status(Some(tool), json)?,
         ToolCmd::Remove { target, yes } => ops::remove(tool, &target, yes)?,
         ToolCmd::Rename { from, to } => ops::rename(tool, &from, &to)?,
@@ -233,7 +234,7 @@ fn run_paseo(cmd: PaseoCmd) -> Result<()> {
                 );
             }
             store.state.paseo_auto = None;
-            let r = paseo::sync(&mut store, &tools::Homes::native()?)?;
+            let r = paseo::sync(&mut store, &tools::Homes::native()?, &mut ui::Cli)?;
             store.save()?;
             println!("{}", paseo::describe(&r));
         }

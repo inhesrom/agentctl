@@ -126,7 +126,7 @@ pub fn snapshot(
             if provider.is_some_and(|p| slot.provider.as_deref() != Some(p)) {
                 continue;
             }
-            let info = inspect_live(store, homes, &slot, true, false)?;
+            let info = inspect_live(store, homes, &slot, true, None)?;
             slots.push(LiveSlot {
                 slot,
                 live: info.as_ref().map(Live::of),

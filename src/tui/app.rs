@@ -6,6 +6,7 @@ use super::backend::Backend;
 use crate::render::{Group, Row, Snapshot, State};
 use crate::store::Account;
 use crate::tools::{Meta, Slot, Tool};
+use crate::ui::{Collect, Level};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::path::PathBuf;
 
@@ -18,9 +19,18 @@ pub struct Header {
 }
 
 /// Work the event loop must perform (possibly slow, touching the store).
+///
+/// `answer` is the user's reply, given in the TUI beforehand, to the question the operation is
+/// expected to ask ("is this unverified login still X?"); `None` when no question is expected.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Op {
     Refresh,
+    Switch {
+        tool: Tool,
+        id: u32,
+        name: String,
+        answer: Option<bool>,
+    },
 }
 
 impl Op {
@@ -28,8 +38,47 @@ impl Op {
     pub fn busy_label(&self) -> &'static str {
         match self {
             Op::Refresh => "Loading accounts…",
+            Op::Switch { .. } => "Switching…",
         }
     }
+    /// The equivalent command line, logged in the message area.
+    pub fn command(&self) -> Option<String> {
+        match self {
+            Op::Refresh => None,
+            Op::Switch { tool, name, .. } => Some(format!("agentctl {tool} switch {name}")),
+        }
+    }
+}
+
+/// A line in the message area.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Msg {
+    pub kind: MsgKind,
+    pub text: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MsgKind {
+    /// The command an operation corresponds to.
+    Command,
+    Info,
+    Warn,
+    Error,
+}
+
+/// A question that must be answered before anything happens.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Confirm {
+    pub question: String,
+    /// Run on `y`.
+    pub yes: Op,
+    /// Run on `n` (`None`: `n` cancels like Esc).
+    pub no: Option<Op>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Modal {
+    Confirm(Confirm),
 }
 
 /// One key binding, for the footer and the help overlay.
@@ -44,6 +93,10 @@ pub const BINDINGS: &[Binding] = &[
         action: "move",
     },
     Binding {
+        keys: "⏎",
+        action: "switch",
+    },
+    Binding {
         keys: "tab",
         action: "tool",
     },
@@ -54,6 +107,10 @@ pub const BINDINGS: &[Binding] = &[
     Binding {
         keys: "r",
         action: "refresh",
+    },
+    Binding {
+        keys: "[ ]",
+        action: "scroll messages",
     },
     Binding {
         keys: "?",
@@ -148,6 +205,11 @@ pub struct App {
     pub selected: usize,
     /// Label of the op being run, shown while the UI waits for it.
     pub busy: Option<&'static str>,
+    /// Message log, oldest first.
+    pub log: Vec<Msg>,
+    /// How many messages at the end of `log` are scrolled out of view.
+    pub log_scroll: usize,
+    pub modal: Option<Modal>,
 }
 
 impl App {
@@ -162,7 +224,99 @@ impl App {
             provider: None,
             selected: 0,
             busy: None,
+            log: vec![],
+            log_scroll: 0,
+            modal: None,
         }
+    }
+
+    pub fn say(&mut self, kind: MsgKind, text: impl Into<String>) {
+        self.log.push(Msg {
+            kind,
+            text: text.into(),
+        });
+        self.log_scroll = 0;
+    }
+
+    fn account(&self, id: u32) -> Option<&Account> {
+        self.snap
+            .tools
+            .iter()
+            .flat_map(|t| &t.accounts)
+            .map(|(a, _)| a)
+            .find(|a| a.id == id)
+    }
+
+    /// The question `inspect_live` will ask before touching `slot` when its login changed since
+    /// agentctl set it and cannot be verified (the `?` state). Same wording as the CLI.
+    pub fn unverified_question(&self, slot: &Slot) -> Option<String> {
+        let live = self
+            .snap
+            .tools
+            .iter()
+            .flat_map(|t| &t.slots)
+            .find(|s| s.slot == *slot)?
+            .live
+            .as_ref()?;
+        let a = self.account(live.probable?)?;
+        Some(format!(
+            "The {slot} login changed since agentctl set it to '{}' and its identity cannot be \
+             verified (offline or expired token). Is it still '{}' (e.g. a token refresh)? \
+             Saying yes updates the saved credential.",
+            a.name, a.name
+        ))
+    }
+
+    /// Run `op` right away, or first ask the unverified-login question for `slot` if needed.
+    fn guarded(&mut self, slot: &Slot, op: impl Fn(Option<bool>) -> Op) -> Option<Op> {
+        match self.unverified_question(slot) {
+            Some(question) => {
+                self.modal = Some(Modal::Confirm(Confirm {
+                    question,
+                    yes: op(Some(true)),
+                    no: Some(op(Some(false))),
+                }));
+                None
+            }
+            None => Some(op(None)),
+        }
+    }
+
+    fn on_enter(&mut self) -> Option<Op> {
+        let row = self.selected_row()?;
+        match row.kind {
+            RowKind::Account(a, _) => self.guarded(&row.slot, |answer| Op::Switch {
+                tool: a.tool,
+                id: a.id,
+                name: a.name.clone(),
+                answer,
+            }),
+            RowKind::Unsaved(_) => {
+                self.say(
+                    MsgKind::Warn,
+                    "This login is not saved yet, so there is nothing to switch to.",
+                );
+                None
+            }
+            RowKind::NotLoggedIn => {
+                self.say(MsgKind::Warn, "No saved account here to switch to.");
+                None
+            }
+        }
+    }
+
+    fn on_modal_key(&mut self, key: KeyEvent) -> Option<Op> {
+        let Some(Modal::Confirm(c)) = &self.modal else {
+            return None;
+        };
+        let op = match key.code {
+            KeyCode::Char('y' | 'Y') => Some(c.yes.clone()),
+            KeyCode::Char('n' | 'N') => c.no.clone(),
+            KeyCode::Esc | KeyCode::Char('q') => None,
+            _ => return None,
+        };
+        self.modal = None;
+        op
     }
 
     /// Rows of the account list for the current tab and provider filter.
@@ -291,6 +445,9 @@ impl App {
             self.quit = true;
             return None;
         }
+        if self.modal.is_some() {
+            return self.on_modal_key(key);
+        }
         if self.help {
             // Any key closes help; q still quits.
             self.help = false;
@@ -321,6 +478,11 @@ impl App {
             KeyCode::Char(c @ '1'..='4') => self.set_tab(TABS[c as usize - '1' as usize]),
             KeyCode::Char('f') => self.cycle_provider(),
             KeyCode::Char('r') => return Some(Op::Refresh),
+            KeyCode::Enter => return self.on_enter(),
+            KeyCode::Char('[') => {
+                self.log_scroll = (self.log_scroll + 1).min(self.log.len().saturating_sub(1))
+            }
+            KeyCode::Char(']') => self.log_scroll = self.log_scroll.saturating_sub(1),
             _ => {}
         }
         None
@@ -328,8 +490,39 @@ impl App {
 
     /// Run `op`. Errors end up in the app state, never as a crash.
     pub fn perform(&mut self, op: Op, backend: &mut dyn Backend) {
+        if let Some(cmd) = op.command() {
+            self.say(MsgKind::Command, format!("› {cmd}"));
+        }
         match op {
             Op::Refresh => self.reload(backend),
+            Op::Switch {
+                tool, id, answer, ..
+            } => {
+                let mut sink = Collect::answering(answer.unwrap_or(false));
+                let r = backend.switch(tool, id, &mut sink);
+                self.finish(sink, answer, r.map(|_| ()));
+                self.reload(backend);
+            }
+        }
+    }
+
+    /// Move an operation's output into the message log.
+    fn finish(&mut self, sink: Collect, answer: Option<bool>, result: anyhow::Result<()>) {
+        if answer.is_none() {
+            // Not anticipated: say how agentctl answered on the user's behalf.
+            for q in &sink.asked {
+                self.say(MsgKind::Warn, format!("{q} → answered no"));
+            }
+        }
+        for (level, text) in sink.lines {
+            let kind = match level {
+                Level::Info => MsgKind::Info,
+                Level::Warn => MsgKind::Warn,
+            };
+            self.say(kind, text);
+        }
+        if let Err(e) = result {
+            self.say(MsgKind::Error, format!("error: {e:#}"));
         }
     }
 
@@ -508,6 +701,160 @@ pub(crate) mod tests {
             .retain(|s| s.slot.provider.as_deref() != Some("zai"));
         app.perform(Op::Refresh, &mut b);
         assert_eq!(app.selected, app.rows().len() - 1);
+    }
+
+    fn select(app: &mut App, name: &str) {
+        app.selected = names(app)
+            .iter()
+            .position(|n| n == name)
+            .unwrap_or_else(|| panic!("no row {name}"));
+    }
+
+    fn log_of(app: &App) -> Vec<(MsgKind, String)> {
+        app.log.iter().map(|m| (m.kind, m.text.clone())).collect()
+    }
+
+    #[test]
+    fn enter_switches_and_logs_output() {
+        let (mut app, mut b) = loaded();
+        select(&mut app, "personal");
+        let op = app.on_key(code(KeyCode::Enter)).expect("switch op");
+        assert_eq!(
+            op,
+            Op::Switch {
+                tool: Tool::Claude,
+                id: 2,
+                name: "personal".into(),
+                answer: None
+            }
+        );
+        b.say = vec![
+            (Level::Warn, "warning: kept a copy".into()),
+            (Level::Info, "Switched claude to 'personal'".into()),
+        ];
+        app.perform(op, &mut b);
+        assert_eq!(
+            b.calls,
+            ["snapshot", "switch claude 2", "snapshot"],
+            "refreshes after"
+        );
+        assert_eq!(
+            log_of(&app),
+            [
+                (MsgKind::Command, "› agentctl claude switch personal".into()),
+                (MsgKind::Warn, "warning: kept a copy".into()),
+                (MsgKind::Info, "Switched claude to 'personal'".into()),
+            ]
+        );
+        assert_eq!(names(&app)[app.selected], "personal", "selection kept");
+    }
+
+    #[test]
+    fn unverified_row_asks_first() {
+        let (mut app, mut b) = loaded();
+        select(&mut app, "claude-a");
+        assert_eq!(app.on_key(code(KeyCode::Enter)), None, "nothing runs yet");
+        let Some(Modal::Confirm(c)) = &app.modal else {
+            panic!("confirm modal expected")
+        };
+        assert!(
+            c.question.starts_with(
+                "The pi (anthropic) login changed since agentctl set it to 'claude-a'"
+            ),
+            "{}",
+            c.question
+        );
+        // other keys are swallowed while the question is open
+        assert_eq!(app.on_key(key('j')), None);
+        assert!(app.modal.is_some());
+
+        let yes = app.on_key(key('y')).expect("op on yes");
+        assert!(app.modal.is_none());
+        assert!(matches!(
+            yes,
+            Op::Switch {
+                id: 4,
+                answer: Some(true),
+                ..
+            }
+        ));
+        b.ask = Some("is it still claude-a?".into());
+        app.perform(yes, &mut b);
+        assert_eq!(b.answers, [true], "the TUI's answer reaches the operation");
+        assert!(
+            !log_of(&app).iter().any(|(_, t)| t.contains("answered")),
+            "an anticipated question is not reported again"
+        );
+
+        app.on_key(code(KeyCode::Enter));
+        let no = app.on_key(key('n')).expect("op on no");
+        assert!(matches!(
+            no,
+            Op::Switch {
+                answer: Some(false),
+                ..
+            }
+        ));
+        app.perform(no, &mut b);
+        assert_eq!(b.answers, [true, false]);
+
+        app.on_key(code(KeyCode::Enter));
+        assert_eq!(app.on_key(code(KeyCode::Esc)), None, "esc cancels");
+        assert!(app.modal.is_none());
+        assert!(!app.quit);
+    }
+
+    #[test]
+    fn unexpected_question_is_answered_no_and_reported() {
+        let (mut app, mut b) = loaded();
+        b.ask = Some("Really?".into());
+        let op = app.on_key(code(KeyCode::Enter)).unwrap();
+        app.perform(op, &mut b);
+        assert_eq!(b.answers, [false]);
+        assert!(log_of(&app).contains(&(MsgKind::Warn, "Really? → answered no".into())));
+    }
+
+    #[test]
+    fn operation_error_is_a_red_message() {
+        let (mut app, mut b) = loaded();
+        b.fail_op = Some("no saved claude account 'x'".into());
+        let op = app.on_key(code(KeyCode::Enter)).unwrap();
+        app.perform(op, &mut b);
+        assert_eq!(
+            log_of(&app).last().unwrap(),
+            &(MsgKind::Error, "error: no saved claude account 'x'".into())
+        );
+        assert!(!app.quit, "errors never end the TUI");
+        assert_eq!(app.rows().len(), 6, "still refreshed");
+    }
+
+    #[test]
+    fn enter_on_rows_without_an_account_explains() {
+        let (mut app, _) = loaded();
+        for row in ["unsaved:pi:zai", "none:codex"] {
+            select(&mut app, row);
+            assert_eq!(app.on_key(code(KeyCode::Enter)), None);
+            assert_eq!(app.log.last().unwrap().kind, MsgKind::Warn);
+        }
+    }
+
+    #[test]
+    fn message_scrolling() {
+        let mut app = App::new(Header::default());
+        for i in 0..5 {
+            app.say(MsgKind::Info, format!("m{i}"));
+        }
+        app.on_key(key('['));
+        app.on_key(key('['));
+        assert_eq!(app.log_scroll, 2);
+        app.on_key(key(']'));
+        assert_eq!(app.log_scroll, 1);
+        for _ in 0..10 {
+            app.on_key(key('['));
+        }
+        assert_eq!(app.log_scroll, 4, "the oldest message stays visible");
+        app.say(MsgKind::Info, "new");
+        assert_eq!(app.log_scroll, 0, "new output scrolls to the bottom");
     }
 
     #[test]

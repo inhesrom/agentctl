@@ -3,12 +3,17 @@
 
 use crate::render::{self, Snapshot};
 use crate::store::Store;
-use crate::tools::{ALL_TOOLS, Homes};
+use crate::tools::{ALL_TOOLS, Homes, Tool};
+use crate::ui::Sink;
 use anyhow::Result;
 
+/// Every method opens the store only for the duration of the call, so CLI commands run next to
+/// the TUI never wait on it. Messages and questions go to `sink`.
 pub trait Backend {
-    /// Accounts and live logins of every tool. Opens the store only for the duration of the call.
+    /// Accounts and live logins of every tool.
     fn snapshot(&mut self) -> Result<Snapshot>;
+    /// `agentctl <tool> switch <id>`
+    fn switch(&mut self, tool: Tool, id: u32, sink: &mut dyn Sink) -> Result<()>;
 }
 
 pub struct Real;
@@ -22,6 +27,10 @@ impl Backend for Real {
         store.save()?;
         Ok(snap)
     }
+
+    fn switch(&mut self, tool: Tool, id: u32, sink: &mut dyn Sink) -> Result<()> {
+        crate::ops::switch(tool, &id.to_string(), None, sink)
+    }
 }
 
 #[cfg(test)]
@@ -32,12 +41,38 @@ pub mod fake {
     use crate::tools::{Meta, Slot, Tool};
     use std::collections::BTreeMap;
 
-    /// Records calls; returns canned data.
+    /// Records calls; returns canned data. `say` lines are sent to the sink by every operation;
+    /// `ask` questions are asked (answers recorded in `answers`); `fail` makes `snapshot` fail and
+    /// `fail_op` every other call.
     #[derive(Default)]
     pub struct Fake {
         pub snap: Snapshot,
         pub fail: Option<String>,
+        pub fail_op: Option<String>,
         pub calls: Vec<String>,
+        pub say: Vec<(crate::ui::Level, String)>,
+        pub ask: Option<String>,
+        pub answers: Vec<bool>,
+    }
+
+    impl Fake {
+        fn op(&mut self, call: String, sink: &mut dyn Sink) -> Result<()> {
+            self.calls.push(call);
+            if let Some(q) = &self.ask {
+                let a = sink.confirm(q)?;
+                self.answers.push(a);
+            }
+            for (level, line) in &self.say {
+                match level {
+                    crate::ui::Level::Info => sink.info(line.clone()),
+                    crate::ui::Level::Warn => sink.warn(line.clone()),
+                }
+            }
+            match &self.fail_op {
+                Some(e) => anyhow::bail!("{e}"),
+                None => Ok(()),
+            }
+        }
     }
 
     impl Backend for Fake {
@@ -47,6 +82,9 @@ pub mod fake {
                 anyhow::bail!("{e}");
             }
             Ok(self.snap.clone())
+        }
+        fn switch(&mut self, tool: Tool, id: u32, sink: &mut dyn Sink) -> Result<()> {
+            self.op(format!("switch {tool} {id}"), sink)
         }
     }
 
