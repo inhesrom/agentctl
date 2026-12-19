@@ -45,29 +45,165 @@ fn shown_org(meta: &Meta) -> Option<&str> {
 
 // ---------- view model ----------
 
-pub struct SlotView {
-    pub slot: Slot,
-    pub info: Option<LiveInfo>,
+/// The live login of a slot, without the credential itself.
+#[derive(Clone, Debug)]
+pub struct Live {
+    pub meta: Meta,
+    /// Saved account this login verifiably belongs to.
+    pub account: Option<u32>,
+    /// Account agentctl last put in this slot, when the login changed in a way that cannot be
+    /// verified offline (see [`LiveInfo::probable`]).
+    pub probable: Option<u32>,
 }
 
-pub fn live_views(
+impl Live {
+    fn of(info: &LiveInfo) -> Live {
+        Live {
+            meta: info.meta.clone(),
+            account: info.account,
+            probable: info.probable,
+        }
+    }
+    /// Logged in with a login agentctl has not saved.
+    pub fn unsaved(&self) -> bool {
+        self.account.is_none() && self.probable.is_none()
+    }
+}
+
+/// A live slot and its login, if any.
+#[derive(Clone, Debug)]
+pub struct LiveSlot {
+    pub slot: Slot,
+    pub live: Option<Live>,
+}
+
+/// Everything `list`/`status` (and the TUI) show for one tool.
+#[derive(Clone, Debug)]
+pub struct ToolSnap {
+    pub tool: Tool,
+    /// Live slots in native order: one for claude/codex, one per provider entry for pi.
+    pub slots: Vec<LiveSlot>,
+    /// Saved accounts in store order, with their state.
+    pub accounts: Vec<(Account, State)>,
+    /// Where the tool's live credential is stored (for display).
+    #[cfg_attr(not(feature = "tui"), allow(dead_code))]
+    pub location: String,
+}
+
+/// Accounts and live logins of several tools at one point in time.
+#[derive(Clone, Debug, Default)]
+pub struct Snapshot {
+    pub tools: Vec<ToolSnap>,
+}
+
+/// One row of the grouped account list.
+#[derive(Clone, Debug)]
+pub enum Row {
+    Account(Account, State),
+    /// A live login agentctl has not saved.
+    Unsaved(Meta),
+}
+
+/// The rows of one slot (`claude`, `pi/anthropic`, …) in display order.
+#[derive(Clone, Debug)]
+pub struct Group {
+    pub slot: Slot,
+    pub rows: Vec<Row>,
+}
+
+/// Inspect live logins and saved accounts of `tools`, optionally only one pi `provider`.
+/// Identities looked up along the way are cached in `store` (the caller saves it).
+pub fn snapshot(
     store: &mut Store,
     homes: &Homes,
-    tool: Tool,
+    tools: &[Tool],
     provider: Option<&str>,
-) -> Result<Vec<SlotView>> {
+) -> Result<Snapshot> {
     let mut out = vec![];
-    for slot in tools::live_slots(homes, tool)? {
-        if provider.is_some_and(|p| slot.provider.as_deref() != Some(p)) {
-            continue;
+    for &tool in tools {
+        let mut slots = vec![];
+        for slot in tools::live_slots(homes, tool)? {
+            if provider.is_some_and(|p| slot.provider.as_deref() != Some(p)) {
+                continue;
+            }
+            let info = inspect_live(store, homes, &slot, true, false)?;
+            slots.push(LiveSlot {
+                slot,
+                live: info.as_ref().map(Live::of),
+            });
         }
-        let info = inspect_live(store, homes, &slot, true, false)?;
-        out.push(SlotView { slot, info });
+        let accounts = store
+            .accounts(tool)
+            .filter(|a| provider.is_none_or(|p| a.provider.as_deref() == Some(p)))
+            .map(|a| (a.clone(), state_of(a, &slots)))
+            .collect();
+        out.push(ToolSnap {
+            tool,
+            slots,
+            accounts,
+            location: homes.describe(tool),
+        });
     }
-    Ok(out)
+    Ok(Snapshot { tools: out })
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
+impl ToolSnap {
+    /// Rows grouped by slot, in display order: pi providers with saved accounts first. Slots
+    /// with nothing to show are left out; no groups at all means "not logged in".
+    pub fn groups(&self) -> Vec<Group> {
+        let unsaved_of = |slot: &Slot| {
+            self.slots.iter().find_map(|v| {
+                (v.slot == *slot)
+                    .then_some(v.live.as_ref())
+                    .flatten()
+                    .filter(|l| l.unsaved())
+            })
+        };
+        let has_accounts = |p: &str| {
+            self.accounts
+                .iter()
+                .any(|(a, _)| a.provider.as_deref() == Some(p))
+        };
+        let slots: Vec<Slot> = if self.tool == Tool::Pi {
+            let mut providers: Vec<String> = self
+                .slots
+                .iter()
+                .filter_map(|v| v.slot.provider.clone())
+                .collect();
+            for (a, _) in &self.accounts {
+                if let Some(p) = &a.provider
+                    && !providers.contains(p)
+                {
+                    providers.push(p.clone());
+                }
+            }
+            providers.sort_by_key(|p| !has_accounts(p));
+            providers
+                .into_iter()
+                .map(|p| Slot::new(Tool::Pi, Some(p)))
+                .collect()
+        } else {
+            vec![Slot::new(self.tool, None)]
+        };
+        slots
+            .into_iter()
+            .filter_map(|slot| {
+                let mut rows: Vec<Row> = self
+                    .accounts
+                    .iter()
+                    .filter(|(a, _)| a.provider == slot.provider)
+                    .map(|(a, st)| Row::Account(a.clone(), *st))
+                    .collect();
+                if let Some(l) = unsaved_of(&slot) {
+                    rows.push(Row::Unsaved(l.meta.clone()));
+                }
+                (!rows.is_empty()).then_some(Group { slot, rows })
+            })
+            .collect()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum State {
     Active,
@@ -109,11 +245,11 @@ struct AccountRef<'a> {
     name: &'a str,
 }
 
-fn state_of(a: &Account, views: &[SlotView]) -> State {
-    let infos = || views.iter().filter_map(|v| v.info.as_ref());
-    if infos().any(|i| i.account == Some(a.id)) {
+fn state_of(a: &Account, slots: &[LiveSlot]) -> State {
+    let lives = || slots.iter().filter_map(|v| v.live.as_ref());
+    if lives().any(|l| l.account == Some(a.id)) {
         State::Active
-    } else if infos().any(|i| i.probable == Some(a.id)) {
+    } else if lives().any(|l| l.probable == Some(a.id)) {
         State::Unverified
     } else {
         State::Inactive
@@ -281,7 +417,7 @@ fn account_item(a: &Account, state: State, indent: usize) -> Item {
     }
 }
 
-fn unsaved_item(slot: &Slot, info: &LiveInfo, indent: usize) -> Item {
+fn unsaved_item(slot: &Slot, meta: &Meta, indent: usize) -> Item {
     let flag = slot
         .provider
         .as_ref()
@@ -291,14 +427,22 @@ fn unsaved_item(slot: &Slot, info: &LiveInfo, indent: usize) -> Item {
         indent,
         mark: Mark::Unsaved,
         name: "not saved".into(),
-        email: info.meta.email.clone().unwrap_or_default(),
-        plan: plan_of(&info.meta),
+        email: meta.email.clone().unwrap_or_default(),
+        plan: plan_of(meta),
         tail: format!("→ agentctl {} save <name>{flag}", slot.tool),
         label: None,
     }
 }
 
 // ---------- list ----------
+
+/// Hint shown for a tool with no live login and no saved accounts.
+pub fn not_logged_in_hint(tool: Tool) -> String {
+    match tool {
+        Tool::Pi => "→ /login in pi, then: agentctl pi save <name>".into(),
+        t => format!("→ log in with `{t}`, then: agentctl {t} save <name>"),
+    }
+}
 
 pub fn list(
     store: &mut Store,
@@ -307,101 +451,7 @@ pub fn list(
     provider: Option<&str>,
     json: bool,
 ) -> Result<()> {
-    let mut lines = vec![];
-    let mut accounts_json: Vec<(Account, State)> = vec![];
-    let mut unsaved_json: Vec<(Slot, Meta)> = vec![];
-    let mut any_unverified = false;
-
-    for &tool in tools {
-        let views = live_views(store, homes, tool, provider)?;
-        let accounts: Vec<Account> = store
-            .accounts(tool)
-            .filter(|a| provider.is_none_or(|p| a.provider.as_deref() == Some(p)))
-            .cloned()
-            .collect();
-        for a in &accounts {
-            let st = state_of(a, &views);
-            any_unverified |= st == State::Unverified;
-            accounts_json.push((a.clone(), st));
-        }
-        for v in &views {
-            if let Some(i) = &v.info
-                && i.account.is_none()
-                && i.probable.is_none()
-            {
-                unsaved_json.push((v.slot.clone(), i.meta.clone()));
-            }
-        }
-        if json {
-            continue;
-        }
-
-        let unsaved_of = |slot: &Slot| {
-            views.iter().find_map(|v| {
-                (v.slot == *slot)
-                    .then_some(v.info.as_ref())
-                    .flatten()
-                    .filter(|i| i.account.is_none() && i.probable.is_none())
-            })
-        };
-
-        // Slots in display order: pi providers with saved accounts first, then the rest.
-        let slots: Vec<Slot> = if tool == Tool::Pi {
-            let mut providers: Vec<String> = views
-                .iter()
-                .filter_map(|v| v.slot.provider.clone())
-                .collect();
-            for a in &accounts {
-                if let Some(p) = &a.provider
-                    && !providers.contains(p)
-                {
-                    providers.push(p.clone());
-                }
-            }
-            providers.sort_by_key(|p| !accounts.iter().any(|a| a.provider.as_deref() == Some(p)));
-            providers
-                .into_iter()
-                .map(|p| Slot::new(Tool::Pi, Some(p)))
-                .collect()
-        } else {
-            vec![Slot::new(tool, None)]
-        };
-
-        let mut tool_rows = 0;
-        for slot in &slots {
-            let mut rows: Vec<Item> = accounts
-                .iter()
-                .filter(|a| a.provider == slot.provider)
-                .map(|a| account_item(a, state_of(a, &views), 0))
-                .collect();
-            if let Some(i) = unsaved_of(slot) {
-                rows.push(unsaved_item(slot, i, 0));
-            }
-            for (k, mut item) in rows.into_iter().enumerate() {
-                item.label = Some(if k == 0 {
-                    slot_label(slot)
-                } else {
-                    String::new()
-                });
-                lines.push(Line::Item(item));
-                tool_rows += 1;
-            }
-        }
-        if tool_rows == 0 {
-            lines.push(Line::Item(Item {
-                indent: 0,
-                mark: Mark::Unsaved,
-                name: "not logged in".into(),
-                email: String::new(),
-                plan: String::new(),
-                tail: match tool {
-                    Tool::Pi => "→ /login in pi, then: agentctl pi save <name>".into(),
-                    t => format!("→ log in with `{t}`, then: agentctl {t} save <name>"),
-                },
-                label: Some(tool.name().into()),
-            }));
-        }
-    }
+    let snap = snapshot(store, homes, tools, provider)?;
 
     if json {
         #[derive(Serialize)]
@@ -410,8 +460,10 @@ pub fn list(
             unsaved: Vec<SlotJson<'a>>,
         }
         let out = Out {
-            accounts: accounts_json
+            accounts: snap
+                .tools
                 .iter()
+                .flat_map(|t| &t.accounts)
                 .map(|(a, st)| AccountJson {
                     id: a.id,
                     tool: a.tool,
@@ -424,42 +476,84 @@ pub fn list(
                     org: a.meta.org.as_deref(),
                 })
                 .collect(),
-            unsaved: unsaved_json
+            unsaved: snap
+                .tools
                 .iter()
-                .map(|(s, m)| SlotJson {
+                .flat_map(|t| &t.slots)
+                .filter_map(|v| Some((&v.slot, v.live.as_ref().filter(|l| l.unsaved())?)))
+                .map(|(s, l)| SlotJson {
                     tool: s.tool,
                     provider: s.provider.as_deref(),
                     logged_in: true,
                     account: None,
                     state: None,
-                    email: m.email.as_deref(),
-                    plan: m.plan.as_deref().map(plan_label),
+                    email: l.meta.email.as_deref(),
+                    plan: l.meta.plan.as_deref().map(plan_label),
                 })
                 .collect(),
         };
         return print_json(&out);
     }
 
+    let mut lines = vec![];
+    for ts in &snap.tools {
+        let groups = ts.groups();
+        for g in &groups {
+            for (k, row) in g.rows.iter().enumerate() {
+                let mut item = match row {
+                    Row::Account(a, st) => account_item(a, *st, 0),
+                    Row::Unsaved(meta) => unsaved_item(&g.slot, meta, 0),
+                };
+                item.label = Some(if k == 0 {
+                    slot_label(&g.slot)
+                } else {
+                    String::new()
+                });
+                lines.push(Line::Item(item));
+            }
+        }
+        if groups.is_empty() {
+            lines.push(Line::Item(Item {
+                indent: 0,
+                mark: Mark::Unsaved,
+                name: "not logged in".into(),
+                email: String::new(),
+                plan: String::new(),
+                tail: not_logged_in_hint(ts.tool),
+                label: Some(ts.tool.name().into()),
+            }));
+        }
+    }
+
+    let any_unverified = snap
+        .tools
+        .iter()
+        .flat_map(|t| &t.accounts)
+        .any(|(_, st)| *st == State::Unverified);
     if any_unverified {
         lines.push(Line::Blank);
-        lines.push(Line::Note(
-            0,
-            "? = token changed since agentctl set it; identity not verified".into(),
-        ));
+        lines.push(Line::Note(0, UNVERIFIED_NOTE.into()));
     }
     print_lines(&lines);
     Ok(())
 }
 
+pub const UNVERIFIED_NOTE: &str = "? = token changed since agentctl set it; identity not verified";
+
 // ---------- status ----------
 
 pub fn status(store: &mut Store, homes: &Homes, tools: &[Tool], json: bool) -> Result<()> {
+    let snap = snapshot(store, homes, tools, None)?;
     let mut lines = vec![];
     let mut slots_json = vec![];
-    for &tool in tools {
-        let views = live_views(store, homes, tool, None)?;
-        let views: Vec<SlotView> = views.into_iter().filter(|v| v.info.is_some()).collect();
-        if views.is_empty() {
+    for ts in &snap.tools {
+        let tool = ts.tool;
+        let live: Vec<(&Slot, &Live)> = ts
+            .slots
+            .iter()
+            .filter_map(|v| Some((&v.slot, v.live.as_ref()?)))
+            .collect();
+        if live.is_empty() {
             slots_json.push((Slot::new(tool, None), None, None));
             lines.push(Line::Item(Item {
                 indent: 0,
@@ -472,9 +566,8 @@ pub fn status(store: &mut Store, homes: &Homes, tools: &[Tool], json: bool) -> R
             }));
             continue;
         }
-        for v in views {
-            let info = v.info.expect("filtered");
-            let label = slot_label(&v.slot);
+        for (slot, info) in live {
+            let label = slot_label(slot);
             let saved = info
                 .account
                 .or(info.probable)
@@ -490,7 +583,7 @@ pub fn status(store: &mut Store, homes: &Homes, tools: &[Tool], json: bool) -> R
                     },
                     0,
                 ),
-                None => unsaved_item(&v.slot, &info, 0),
+                None => unsaved_item(slot, &info.meta, 0),
             };
             item.label = Some(label);
             lines.push(Line::Item(item));
@@ -501,7 +594,7 @@ pub fn status(store: &mut Store, homes: &Homes, tools: &[Tool], json: bool) -> R
                     State::Unverified
                 }
             });
-            slots_json.push((v.slot.clone(), Some((info.meta.clone(), saved)), state));
+            slots_json.push((slot.clone(), Some((info.meta.clone(), saved)), state));
         }
     }
     if json {
@@ -547,6 +640,112 @@ mod tests {
         assert_eq!(plan_label("Ultra"), "Ultra");
         assert_eq!(plan_label("api key"), "API key");
         assert_eq!(plan_label("plus"), "Plus");
+    }
+
+    /// `snapshot` against fixture homes and a temporary store: states, unsaved logins, and the
+    /// grouping/order `list` prints.
+    #[test]
+    fn snapshot_states_and_groups() {
+        use crate::store::LastWrite;
+        use serde_json::json;
+        let d = tempfile::tempdir().unwrap();
+        let homes = Homes {
+            claude_dir_override: None,
+            claude_dir: d.path().join("claude"),
+            claude_json: d.path().join("claude/.claude.json"),
+            codex_home: d.path().join("codex"),
+            pi_dir: d.path().join("pi"),
+            keychain: false,
+        };
+        for dir in ["claude", "codex", "pi"] {
+            std::fs::create_dir_all(d.path().join(dir)).unwrap();
+        }
+        let write = |p: &str, v: &serde_json::Value| {
+            std::fs::write(d.path().join(p), v.to_string()).unwrap();
+        };
+        let codex_live = json!({"OPENAI_API_KEY": "sk-1"});
+        write("codex/auth.json", &codex_live);
+        let ant = json!({"type": "oauth", "access": "x", "email": "a@x.y"});
+        let moon_now = json!({"type": "oauth", "access": "opaque-2"});
+        write(
+            "pi/auth.json",
+            &json!({
+                "openai-codex": {"type": "api_key", "key": "k1"},
+                "anthropic": ant,
+                "zai": {"type": "api_key", "key": "z"},
+                "moonshot": moon_now,
+            }),
+        );
+
+        let mut store = Store::open_at(d.path().join("store")).unwrap();
+        let slot = |t, p: Option<&str>| Slot::new(t, p.map(String::from));
+        let id = |s: &Slot, v: &serde_json::Value| tools::identify(s, v, false);
+        let codex = slot(Tool::Codex, None);
+        store
+            .add(&codex, "main", id(&codex, &codex_live), &codex_live)
+            .unwrap();
+        let old = json!({"OPENAI_API_KEY": "sk-2"});
+        store.add(&codex, "old", id(&codex, &old), &old).unwrap();
+        let s_ant = slot(Tool::Pi, Some("anthropic"));
+        store.add(&s_ant, "ant", id(&s_ant, &ant), &ant).unwrap();
+        let s_gem = slot(Tool::Pi, Some("gemini"));
+        let gem = json!({"type": "api_key", "key": "g"});
+        store.add(&s_gem, "gem", id(&s_gem, &gem), &gem).unwrap();
+        // moonshot: agentctl put "moon" there, then the opaque token changed -> unverified
+        let s_moon = slot(Tool::Pi, Some("moonshot"));
+        let moon_then = json!({"type": "oauth", "access": "opaque-1"});
+        let moon = store
+            .add(&s_moon, "moon", Meta::default(), &moon_then)
+            .unwrap();
+        store.state.last.insert(
+            s_moon.key(),
+            LastWrite {
+                id: moon,
+                fingerprint: tools::fingerprint(&moon_then),
+            },
+        );
+
+        let snap = snapshot(&mut store, &homes, &tools::ALL_TOOLS, None).unwrap();
+        let names = |t: &ToolSnap| -> Vec<String> {
+            t.groups()
+                .iter()
+                .flat_map(|g| {
+                    g.rows.iter().map(|r| match r {
+                        Row::Account(a, st) => format!("{}/{}:{st:?}", g.slot.key(), a.name),
+                        Row::Unsaved(m) => {
+                            format!("{}/unsaved:{}", g.slot.key(), m.plan.clone().unwrap())
+                        }
+                    })
+                })
+                .collect()
+        };
+        let [claude, codex, pi] = &snap.tools[..] else {
+            panic!("three tools")
+        };
+        assert!(claude.groups().is_empty(), "claude: not logged in");
+        assert_eq!(claude.slots.len(), 1);
+        assert!(claude.slots[0].live.is_none());
+        assert!(claude.location.ends_with(".credentials.json"));
+        assert_eq!(names(codex), ["codex/main:Active", "codex/old:Inactive"]);
+        assert_eq!(
+            names(pi),
+            [
+                "pi:anthropic/ant:Active",
+                "pi:moonshot/moon:Unverified",
+                "pi:gemini/gem:Inactive",
+                "pi:openai-codex/unsaved:api key",
+                "pi:zai/unsaved:api key",
+            ]
+        );
+        let moon_live = pi.slots.iter().find(|s| s.slot == s_moon).unwrap();
+        let moon_live = moon_live.live.as_ref().unwrap();
+        assert_eq!((moon_live.account, moon_live.probable), (None, Some(moon)));
+        assert!(!moon_live.unsaved());
+
+        // one pi provider, like `agentctl pi list -p anthropic`
+        let snap = snapshot(&mut store, &homes, &[Tool::Pi], Some("anthropic")).unwrap();
+        assert_eq!(names(&snap.tools[0]), ["pi:anthropic/ant:Active"]);
+        assert_eq!(snap.tools[0].slots.len(), 1);
     }
 
     #[test]

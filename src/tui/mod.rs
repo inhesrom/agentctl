@@ -1,36 +1,40 @@
 //! `agentctl tui`: a full-screen terminal UI over the same operations as the CLI.
 //!
 //! - `app`: state machine (keys → state changes + [`app::Op`]s), no I/O.
+//! - `backend`: the only path to the store and native logins (the CLI's own functions).
 //! - `view`: rendering of `App`.
 //! - `term`: terminal setup/teardown and panic safety.
 
 pub mod app;
+pub mod backend;
 pub mod term;
 pub mod view;
 
 use anyhow::{Result, bail};
-use app::{App, Header};
+use app::{App, Header, Op};
 use ratatui::crossterm::event::{self, Event, KeyEventKind};
 use std::io::IsTerminal;
-
-/// `~/x` for paths inside the home directory.
-fn tilde(p: &std::path::Path) -> String {
-    if let Some(h) = dirs::home_dir()
-        && let Ok(rest) = p.strip_prefix(&h)
-    {
-        return format!("~/{}", rest.display());
-    }
-    p.display().to_string()
-}
 
 pub fn header() -> Header {
     Header {
         version: env!("CARGO_PKG_VERSION").into(),
-        store: crate::paths::store_root()
-            .map(|p| tilde(&p))
-            .unwrap_or_else(|e| format!("({e})")),
+        store_root: crate::paths::store_root().unwrap_or_default(),
         offline: crate::paths::offline(),
     }
+}
+
+/// Run `op`, showing its busy label while it blocks.
+fn perform(
+    term: &mut term::Term,
+    app: &mut App,
+    op: Op,
+    backend: &mut backend::Real,
+) -> Result<()> {
+    app.busy = Some(op.busy_label());
+    term.tty.draw(|f| view::draw(f, app))?;
+    app.perform(op, backend);
+    app.busy = None;
+    Ok(())
 }
 
 pub fn run() -> Result<i32> {
@@ -38,7 +42,9 @@ pub fn run() -> Result<i32> {
         bail!("agentctl tui needs an interactive terminal");
     }
     let mut app = App::new(header());
+    let mut backend = backend::Real;
     let mut term = term::enter()?;
+    perform(&mut term, &mut app, Op::Refresh, &mut backend)?;
     loop {
         term.tty.draw(|f| view::draw(f, &app))?;
         if app.quit {
@@ -47,7 +53,7 @@ pub fn run() -> Result<i32> {
         match event::read()? {
             Event::Key(k) if k.kind == KeyEventKind::Press => {
                 if let Some(op) = app.on_key(k) {
-                    match op {}
+                    perform(&mut term, &mut app, op, &mut backend)?;
                 }
             }
             _ => {}
