@@ -51,6 +51,14 @@ pub enum Op {
         id: u32,
         name: String,
     },
+    /// Run the tool under account `id`, on the user's terminal.
+    Exec {
+        tool: Tool,
+        id: u32,
+        name: String,
+        args: Vec<String>,
+        answer: Option<bool>,
+    },
 }
 
 /// ` -p <provider>` for pi slots.
@@ -70,6 +78,18 @@ impl Op {
             Op::Save { .. } => "Saving…",
             Op::Rename { .. } => "Renaming…",
             Op::Remove { .. } => "Removing…",
+            Op::Exec { .. } => "Running…",
+        }
+    }
+
+    /// The op hands the terminal to a child process: the event loop must suspend the TUI around
+    /// it. Returns the line to print on the plain terminal first.
+    pub fn suspends(&self) -> Option<String> {
+        match self {
+            Op::Exec { tool, name, .. } => Some(format!(
+                "agentctl: starting {tool} as '{name}'; the agentctl TUI comes back when it exits."
+            )),
+            _ => None,
         }
     }
     /// The equivalent command line, logged in the message area.
@@ -89,6 +109,13 @@ impl Op {
                 Some(format!("agentctl {tool} rename {from} {to}"))
             }
             Op::Remove { tool, name, .. } => Some(format!("agentctl {tool} remove {name} --yes")),
+            Op::Exec {
+                tool, name, args, ..
+            } => Some(if args.is_empty() {
+                format!("agentctl {tool} exec {name}")
+            } else {
+                format!("agentctl {tool} exec {name} -- {}", shell_words::join(args))
+            }),
         }
     }
 }
@@ -126,6 +153,13 @@ pub enum PromptFor {
     Save { slot: Slot, live: Option<u32> },
     /// Rename account `id`.
     Rename { tool: Tool, id: u32, from: String },
+    /// Extra arguments for running the tool as account `id`.
+    ExecArgs { slot: Slot, id: u32, name: String },
+}
+
+/// Split a command line the way a POSIX shell would (quotes, escapes).
+pub fn split_args(text: &str) -> Result<Vec<String>, String> {
+    shell_words::split(text).map_err(|e| format!("cannot split the arguments: {e}"))
 }
 
 /// A one-line text prompt.
@@ -169,6 +203,7 @@ pub const BINDINGS: &[Binding] = &[
     bind("a", "save login", true),
     bind("e", "rename", true),
     bind("d", "remove", true),
+    bind("x", "run session", true),
     bind("tab 1-4", "tool tab", false),
     bind("f", "pi provider filter", false),
     bind("r", "refresh", true),
@@ -412,6 +447,7 @@ impl App {
                     None => Ok(()),
                 }
             }
+            PromptFor::ExecArgs { .. } => split_args(text).map(|_| ()),
         }
     }
 
@@ -442,6 +478,30 @@ impl App {
             },
             error: None,
             submit: "rename",
+        }));
+    }
+
+    /// `x`: ask for extra arguments, then run the tool as the selected account.
+    fn on_exec(&mut self) {
+        let Some(a) = self.selected_account("run a session as") else {
+            return;
+        };
+        self.modal = Some(Modal::Prompt(Prompt {
+            title: format!(" Run {} as '{}' ", a.tool, a.name),
+            label: format!(
+                "Start `{}` as {} without changing the active login. Extra arguments \
+                 (optional, e.g. --resume):",
+                a.tool,
+                label(&a)
+            ),
+            input: Input::default(),
+            purpose: PromptFor::ExecArgs {
+                slot: a.slot(),
+                id: a.id,
+                name: a.name.clone(),
+            },
+            error: None,
+            submit: "run",
         }));
     }
 
@@ -510,6 +570,16 @@ impl App {
                     }
                     _ => self.guarded(&slot, |answer| op(false, answer)),
                 }
+            }
+            PromptFor::ExecArgs { slot, id, name } => {
+                let args = split_args(&text).unwrap_or_default();
+                self.guarded(&slot, |answer| Op::Exec {
+                    tool: slot.tool,
+                    id,
+                    name: name.clone(),
+                    args: args.clone(),
+                    answer,
+                })
             }
             PromptFor::Rename { tool, id, from } => {
                 if text == from {
@@ -741,6 +811,7 @@ impl App {
             KeyCode::Char('a') => self.on_save(),
             KeyCode::Char('e') => self.on_rename(),
             KeyCode::Char('d') => self.on_remove(),
+            KeyCode::Char('x') => self.on_exec(),
             KeyCode::Char('[') => {
                 self.log_scroll = (self.log_scroll + 1).min(self.log.len().saturating_sub(1))
             }
@@ -790,6 +861,24 @@ impl App {
                 let mut sink = Collect::default();
                 let r = backend.remove(tool, id, &mut sink);
                 self.finish(sink, None, r);
+                self.reload(backend);
+            }
+            Op::Exec {
+                tool,
+                id,
+                args,
+                answer,
+                ..
+            } => {
+                let mut sink = Collect::answering(answer.unwrap_or(false));
+                let r = backend.exec(tool, id, &args, &mut sink);
+                let code = r.as_ref().ok().copied();
+                self.finish(sink, answer, r.map(|_| ()));
+                match code {
+                    Some(0) => self.say(MsgKind::Info, format!("{tool} exited with status 0")),
+                    Some(c) => self.say(MsgKind::Warn, format!("{tool} exited with status {c}")),
+                    None => {}
+                }
                 self.reload(backend);
             }
         }
@@ -1407,11 +1496,124 @@ pub(crate) mod tests {
     fn rename_and_remove_need_an_account_row() {
         let (mut app, _) = loaded();
         select(&mut app, "none:codex");
-        for k in ['e', 'd'] {
+        for k in ['e', 'd', 'x'] {
             app.on_key(key(k));
             assert!(app.modal.is_none());
             assert_eq!(app.log.last().unwrap().kind, MsgKind::Warn);
         }
+    }
+
+    #[test]
+    fn exec_args_are_split_like_a_shell() {
+        assert_eq!(split_args("").unwrap(), Vec::<String>::new());
+        assert_eq!(split_args("  --resume  ").unwrap(), ["--resume"]);
+        assert_eq!(
+            split_args(r#"--model gpt-5 -p "fix the bug" it\'s 'a b'"#).unwrap(),
+            ["--model", "gpt-5", "-p", "fix the bug", "it's", "a b"]
+        );
+        assert!(
+            split_args("say \"hi")
+                .unwrap_err()
+                .starts_with("cannot split")
+        );
+    }
+
+    #[test]
+    fn exec_prompts_for_args_and_suspends() {
+        let (mut app, mut b) = loaded();
+        select(&mut app, "personal");
+        app.on_key(key('x'));
+        let p = prompt(&app);
+        assert_eq!(p.input.text(), "");
+        assert!(p.label.contains("without changing the active login"));
+        type_text(&mut app, "--model 'x y");
+        assert!(prompt(&app).error.is_some(), "unbalanced quote flagged");
+        assert_eq!(app.on_key(code(KeyCode::Enter)), None, "refused");
+        type_text(&mut app, "'");
+        let op = app.on_key(code(KeyCode::Enter)).expect("exec op");
+        assert_eq!(
+            op,
+            Op::Exec {
+                tool: Tool::Claude,
+                id: 2,
+                name: "personal".into(),
+                args: vec!["--model".into(), "x y".into()],
+                answer: None
+            }
+        );
+        // the event loop must hand the terminal over for this op, and only this kind of op
+        let banner = op.suspends().expect("exec suspends the TUI");
+        assert!(banner.contains("starting claude as 'personal'"), "{banner}");
+        assert_eq!(Op::Refresh.suspends(), None);
+        assert_eq!(
+            Op::Remove {
+                tool: Tool::Pi,
+                id: 1,
+                name: "x".into()
+            }
+            .suspends(),
+            None
+        );
+
+        b.exit = 3;
+        b.say = vec![(Level::Warn, "warning: could not share x".into())];
+        app.perform(op, &mut b);
+        assert_eq!(b.calls[1], r#"exec claude 2 ["--model", "x y"]"#);
+        assert_eq!(
+            log_of(&app),
+            [
+                (
+                    MsgKind::Command,
+                    "› agentctl claude exec personal -- --model 'x y'".into()
+                ),
+                (MsgKind::Warn, "warning: could not share x".into()),
+                (MsgKind::Warn, "claude exited with status 3".into()),
+            ]
+        );
+        assert_eq!(b.calls.last().unwrap(), "snapshot", "refreshed afterwards");
+    }
+
+    #[test]
+    fn exec_status_zero_and_errors() {
+        let (mut app, mut b) = loaded();
+        app.on_key(key('x'));
+        let op = app.on_key(code(KeyCode::Enter)).unwrap();
+        app.perform(op.clone(), &mut b);
+        assert_eq!(app.log[0].text, "› agentctl claude exec work");
+        assert_eq!(
+            app.log.last().unwrap(),
+            &Msg {
+                kind: MsgKind::Info,
+                text: "claude exited with status 0".into()
+            }
+        );
+        b.fail_op = Some("`claude` was not found on PATH".into());
+        app.perform(op, &mut b);
+        assert_eq!(
+            app.log.last().unwrap(),
+            &Msg {
+                kind: MsgKind::Error,
+                text: "error: `claude` was not found on PATH".into()
+            }
+        );
+    }
+
+    #[test]
+    fn exec_of_unverified_account_asks_first() {
+        let (mut app, _) = loaded();
+        select(&mut app, "claude-a");
+        app.on_key(key('x'));
+        assert_eq!(app.on_key(code(KeyCode::Enter)), None);
+        assert!(matches!(app.modal, Some(Modal::Confirm(_))));
+        let op = app.on_key(key('n')).unwrap();
+        assert!(matches!(
+            op,
+            Op::Exec {
+                answer: Some(false),
+                id: 4,
+                ..
+            }
+        ));
     }
 
     #[test]

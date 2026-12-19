@@ -7,7 +7,7 @@ use crate::fsutil::{self, LinkKind, exists_no_follow, link_entry};
 use crate::ops::inspect_live;
 use crate::store::Store;
 use crate::tools::{Homes, Tool};
-use crate::ui::{self, Sink};
+use crate::ui::Sink;
 use anyhow::{Context, Result, bail};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -192,6 +192,7 @@ pub fn exec(
     target: &str,
     provider: Option<String>,
     args: Vec<OsString>,
+    sink: &mut dyn Sink,
 ) -> Result<i32> {
     if tool != Tool::Pi && provider.is_some() {
         bail!("--provider only applies to pi");
@@ -203,19 +204,19 @@ pub fn exec(
     let cmd = command_for(tool)?;
 
     // Keep the saved copy current and detect "this account is already the live login".
-    let live = inspect_live(&mut store, &homes, &slot, true, Some(&mut ui::Cli))?;
+    let live = inspect_live(&mut store, &homes, &slot, true, Some(&mut *sink))?;
     if live.as_ref().is_some_and(|i| i.account == Some(acct.id)) {
         store.save()?;
         drop(store);
-        eprintln!(
+        sink.warn(format!(
             "agentctl: '{}' is already the active {slot} login; running {tool} normally",
             acct.name
-        );
+        ));
         return run(cmd, &args);
     }
 
     let profile = store.profile_dir(acct.id);
-    crate::profile::prepare(&mut store, &homes, &acct, &mut ui::Cli)?;
+    crate::profile::prepare(&mut store, &homes, &acct, sink)?;
     store.save()?;
     drop(store);
 
@@ -226,13 +227,13 @@ pub fn exec(
     // Write back anything the session refreshed.
     let mut store = Store::open()?;
     if store.get(acct.id).is_none() {
-        eprintln!(
+        sink.warn(format!(
             "warning: account '{}' was removed during the session",
             acct.name
-        );
+        ));
         return Ok(code);
     }
-    crate::profile::reconcile_existing(&mut store, &homes, acct.id, &mut ui::Cli)?;
+    crate::profile::reconcile_existing(&mut store, &homes, acct.id, sink)?;
     store.save()?;
     Ok(code)
 }
@@ -250,13 +251,13 @@ mod tests {
         std::fs::write(native.join("settings.json"), "{}").unwrap();
         std::fs::write(native.join(".credentials.json"), "{}").unwrap();
         std::fs::create_dir_all(&profile).unwrap();
-        link_shared(Tool::Claude, &native, &profile, &mut ui::Cli).unwrap();
+        link_shared(Tool::Claude, &native, &profile, &mut crate::ui::Cli).unwrap();
         assert!(profile.join("skills").exists());
         assert!(profile.join("settings.json").exists());
         assert!(!profile.join("agents").exists());
         assert!(!exists_no_follow(&profile.join(".credentials.json")));
         // idempotent
-        link_shared(Tool::Claude, &native, &profile, &mut ui::Cli).unwrap();
+        link_shared(Tool::Claude, &native, &profile, &mut crate::ui::Cli).unwrap();
     }
 
     #[test]

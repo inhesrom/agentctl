@@ -20,6 +20,9 @@ pub trait Backend {
     fn rename(&mut self, tool: Tool, id: u32, to: &str, sink: &mut dyn Sink) -> Result<()>;
     /// `agentctl <tool> remove <id> --yes` (the TUI asks first)
     fn remove(&mut self, tool: Tool, id: u32, sink: &mut dyn Sink) -> Result<()>;
+    /// `agentctl <tool> exec <id> -- <args>`: runs the tool on the user's terminal (the caller
+    /// has suspended the TUI) and returns its exit status.
+    fn exec(&mut self, tool: Tool, id: u32, args: &[String], sink: &mut dyn Sink) -> Result<i32>;
 }
 
 pub struct Real;
@@ -49,6 +52,11 @@ impl Backend for Real {
     fn remove(&mut self, tool: Tool, id: u32, sink: &mut dyn Sink) -> Result<()> {
         crate::ops::remove(tool, &id.to_string(), true, sink)
     }
+
+    fn exec(&mut self, tool: Tool, id: u32, args: &[String], sink: &mut dyn Sink) -> Result<i32> {
+        let args = args.iter().map(Into::into).collect();
+        crate::exec::exec(tool, &id.to_string(), None, args, sink)
+    }
 }
 
 #[cfg(test)]
@@ -71,6 +79,8 @@ pub mod fake {
         pub say: Vec<(crate::ui::Level, String)>,
         pub ask: Option<String>,
         pub answers: Vec<bool>,
+        /// Exit status `exec` reports.
+        pub exit: i32,
     }
 
     impl Fake {
@@ -118,6 +128,16 @@ pub mod fake {
         }
         fn remove(&mut self, tool: Tool, id: u32, sink: &mut dyn Sink) -> Result<()> {
             self.op(format!("remove {tool} {id}"), sink)
+        }
+        fn exec(
+            &mut self,
+            tool: Tool,
+            id: u32,
+            args: &[String],
+            sink: &mut dyn Sink,
+        ) -> Result<i32> {
+            self.op(format!("exec {tool} {id} {args:?}"), sink)?;
+            Ok(self.exit)
         }
     }
 

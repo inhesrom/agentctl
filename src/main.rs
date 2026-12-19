@@ -218,7 +218,7 @@ fn run_tool(tool: Tool, cmd: ToolCmd) -> Result<i32> {
             target,
             provider,
             args,
-        } => return exec::exec(tool, &target, provider, args),
+        } => return exec::exec(tool, &target, provider, args, &mut ui::Cli),
     }
     Ok(0)
 }

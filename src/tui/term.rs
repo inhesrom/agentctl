@@ -7,7 +7,7 @@ use ratatui::backend::CrosstermBackend;
 use ratatui::crossterm::cursor::{Hide, Show};
 use ratatui::crossterm::execute;
 use ratatui::crossterm::terminal::{
-    EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
+    Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
 use std::io::{Stdout, Write, stdout};
 use std::sync::Once;
@@ -60,6 +60,25 @@ pub fn enter() -> Result<Term> {
         }
     };
     Ok(Term { tty })
+}
+
+impl Term {
+    /// Give the terminal back to the user (cooked mode, main screen) so a child process such as
+    /// `claude` or a sign-in flow can use it.
+    pub fn suspend(&mut self) {
+        restore();
+    }
+
+    /// Take the terminal back after `suspend`; the next draw repaints everything. (A fresh
+    /// `Terminal` rather than `Terminal::clear`, which asks the terminal for the cursor position
+    /// and waits for the answer.)
+    pub fn resume(&mut self) -> Result<()> {
+        enable_raw_mode()?;
+        write_enter(&mut stdout())?;
+        execute!(stdout(), Clear(ClearType::All))?;
+        self.tty = Terminal::new(CrosstermBackend::new(stdout()))?;
+        Ok(())
+    }
 }
 
 impl Drop for Term {

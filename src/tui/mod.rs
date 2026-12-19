@@ -14,7 +14,7 @@ pub mod view;
 use anyhow::{Result, bail};
 use app::{App, Header, Op};
 use ratatui::crossterm::event::{self, Event, KeyEventKind};
-use std::io::IsTerminal;
+use std::io::{IsTerminal, Write};
 
 pub fn header() -> Header {
     Header {
@@ -24,18 +24,36 @@ pub fn header() -> Header {
     }
 }
 
-/// Run `op`, showing its busy label while it blocks.
+/// Run `op`, showing its busy label while it blocks. Ops that need the terminal (running a tool,
+/// signing in) get it: the TUI steps aside until they finish and the user presses Enter.
 fn perform(
     term: &mut term::Term,
     app: &mut App,
     op: Op,
     backend: &mut backend::Real,
 ) -> Result<()> {
-    app.busy = Some(op.busy_label());
-    term.tty.draw(|f| view::draw(f, app))?;
+    let Some(banner) = op.suspends() else {
+        app.busy = Some(op.busy_label());
+        term.tty.draw(|f| view::draw(f, app))?;
+        app.perform(op, backend);
+        app.busy = None;
+        return Ok(());
+    };
+    term.suspend();
+    println!("{banner}\n");
+    let from = app.log.len();
     app.perform(op, backend);
-    app.busy = None;
-    Ok(())
+    println!();
+    for m in &app.log[from..] {
+        if m.kind != app::MsgKind::Command {
+            println!("{}", m.text);
+        }
+    }
+    print!("Press Enter to return to agentctl… ");
+    std::io::stdout().flush()?;
+    let mut line = String::new();
+    let _ = std::io::stdin().read_line(&mut line);
+    term.resume()
 }
 
 pub fn run() -> Result<i32> {
