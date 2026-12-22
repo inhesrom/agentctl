@@ -862,10 +862,9 @@ pub(crate) mod tests {
         let (mut a, _) = loaded();
         let s = render(&a, 140, 26);
         assert!(s.contains("active login"), "{s}");
-        assert!(
-            s.contains("/tmp/store/profiles/1") || s.contains("profiles/1"),
-            "{s}"
-        );
+        // The profile path uses the platform's separator (`profiles\1` on Windows).
+        let profile = std::path::Path::new("profiles").join("1");
+        assert!(s.contains(&profile.display().to_string()), "{s}");
         assert!(
             s.contains("? = token changed since agentctl set it;"),
             "legend shown when something is unverified:\n{s}"
