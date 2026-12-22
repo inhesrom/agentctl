@@ -21,6 +21,12 @@ if [ "${1:-}" = "--setup-only" ]; then
   shift
 fi
 
+# rustup and cargo keep their state under the real home directory. Find it from the user database,
+# not $HOME, which points into a sandbox once its env.sh has been sourced.
+real_home="$(eval echo "~$(id -un)")"
+export RUSTUP_HOME="${RUSTUP_HOME:-$real_home/.rustup}"
+export CARGO_HOME="${CARGO_HOME:-$real_home/.cargo}"
+
 root="$(cd "$(dirname "$0")/.." && pwd)"
 (cd "$root" && cargo build --quiet)
 bin="$root/target/debug/agentctl"
@@ -90,6 +96,9 @@ export AGENTCTL_CODEX_BIN="$dir/bin/codex"
 export AGENTCTL_PI_BIN="$dir/bin/pi"
 export PASEO_HOME="$dir/paseo"
 export AGENTCTL_PASEO_BIN="$dir/bin/paseo"
+# keep rustup/cargo working although HOME moved
+export RUSTUP_HOME="$RUSTUP_HOME"
+export CARGO_HOME="$CARGO_HOME"
 unset XDG_CONFIG_HOME
 # agentctl and the fake claude/codex/pi/paseo come first on PATH
 export PATH="$dir/bin:\$PATH"
