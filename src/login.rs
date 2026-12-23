@@ -10,10 +10,12 @@ use crate::fsutil::{ensure_private_dir, now_secs};
 use crate::ops::{describe, label};
 use crate::store::{LastWrite, Store, valid_name};
 use crate::tools::{self, Homes, Slot, Tool, fingerprint};
+use crate::ui::Sink;
 use anyhow::{Context, Result, bail};
 use std::ffi::OsString;
 use std::path::PathBuf;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LoginOpts {
     pub provider: Option<String>,
     pub force: bool,
@@ -89,7 +91,7 @@ fn sweep_stale(tmp_root: &std::path::Path, keychain: bool) {
     }
 }
 
-pub fn login(tool: Tool, name: &str, opts: LoginOpts) -> Result<i32> {
+pub fn login(tool: Tool, name: &str, opts: LoginOpts, sink: &mut dyn Sink) -> Result<i32> {
     valid_name(name)?;
     let provider = match (tool, opts.provider) {
         (Tool::Pi, Some(p)) if !p.is_empty() => Some(p),
@@ -114,10 +116,10 @@ pub fn login(tool: Tool, name: &str, opts: LoginOpts) -> Result<i32> {
                 );
             }
             if !opts.force {
-                eprintln!(
+                sink.warn(format!(
                     "note: '{name}' already exists; signing in to the same account refreshes it \
                      (use --force to replace it with a different account)"
-                );
+                ));
             }
         }
         store.root.clone()
@@ -137,9 +139,9 @@ pub fn login(tool: Tool, name: &str, opts: LoginOpts) -> Result<i32> {
 
     let mut args = login_args(tool, provider.as_deref(), opts.headless);
     args.extend(opts.args);
-    eprintln!(
+    sink.warn(format!(
         "agentctl: signing in to a new {slot} account (your current login is not affected)..."
-    );
+    ));
     let mut cmd = cmd;
     cmd.env(tool.home_env(), &temp.dir);
     let code = run(cmd, &args)?;
@@ -171,14 +173,14 @@ pub fn login(tool: Tool, name: &str, opts: LoginOpts) -> Result<i32> {
             store.update_secret(id, &value, &meta)?;
             let a = store.get(id).expect("exists");
             if a.name != name {
-                println!(
+                sink.info(format!(
                     "This {slot} account is already saved as {} — its credential was refreshed.\n\
                      Rename it with: agentctl {tool} rename {} {name}",
                     label(a),
                     a.name
-                );
+                ));
             } else {
-                println!("Refreshed saved {slot} account {}", label(a));
+                sink.info(format!("Refreshed saved {slot} account {}", label(a)));
             }
             id
         }
@@ -195,21 +197,21 @@ pub fn login(tool: Tool, name: &str, opts: LoginOpts) -> Result<i32> {
             store.update_secret(existing.id, &value, &meta)?;
             store.get_mut(existing.id).expect("exists").meta = meta.clone();
             let a = store.get(existing.id).expect("exists");
-            println!("Replaced saved {slot} account {}", label(a));
+            sink.info(format!("Replaced saved {slot} account {}", label(a)));
             existing.id
         }
         (None, None) => {
             let id = store.add(&slot, name, meta.clone(), &value)?;
-            println!(
+            sink.info(format!(
                 "Saved {slot} account {}",
                 label(store.get(id).expect("added"))
-            );
+            ));
             id
         }
     };
 
     // If this account is the one currently active, give the default login the fresh tokens too.
-    let live_is_this = crate::ops::inspect_live(&mut store, &native, &slot, true, false)?
+    let live_is_this = crate::ops::inspect_live(&mut store, &native, &slot, true, None)?
         .is_some_and(|i| i.account == Some(id));
     if live_is_this && !opts.switch {
         tools::write_live(&native, &slot, &value, &mut |loc, bytes| {
@@ -222,17 +224,21 @@ pub fn login(tool: Tool, name: &str, opts: LoginOpts) -> Result<i32> {
                 fingerprint: fp,
             },
         );
-        println!("It is the active {slot} login, so that was refreshed too.");
+        sink.info(format!(
+            "It is the active {slot} login, so that was refreshed too."
+        ));
     }
-    crate::paseo::auto(&mut store, &native);
+    crate::paseo::auto(&mut store, &native, sink);
     store.save()?;
     drop(store);
     drop(temp);
 
     if opts.switch {
-        crate::ops::switch(tool, &id.to_string(), provider)?;
+        crate::ops::switch(tool, &id.to_string(), provider, sink)?;
     } else if !live_is_this {
-        println!("Use it with: agentctl {tool} switch {name}   (or: agentctl {tool} exec {name})");
+        sink.info(format!(
+            "Use it with: agentctl {tool} switch {name}   (or: agentctl {tool} exec {name})"
+        ));
     }
     Ok(0)
 }
