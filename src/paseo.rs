@@ -8,6 +8,7 @@
 use crate::fsutil::{read_json, write_json};
 use crate::store::{Account, Store};
 use crate::tools::{Homes, Tool};
+use crate::ui::Sink;
 use anyhow::{Context, Result, bail};
 use serde_json::{Map, Value, json};
 use std::path::PathBuf;
@@ -100,18 +101,18 @@ fn providers_mut(cfg: &mut Value) -> Result<&mut Map<String, Value>> {
 
 /// Write one provider entry per saved account (creating/refreshing profile homes) and remove
 /// entries of accounts that no longer exist.
-pub fn sync(store: &mut Store, native: &Homes) -> Result<Report> {
+pub fn sync(store: &mut Store, native: &Homes, sink: &mut dyn Sink) -> Result<Report> {
     let (path, mut cfg) = load_config()?;
     // Pull refreshes of the active logins into the store first, so profiles get current tokens.
     for tool in crate::tools::ALL_TOOLS {
         for slot in crate::tools::live_slots(native, tool)? {
-            crate::ops::inspect_live(store, native, &slot, true, true)?;
+            crate::ops::inspect_live(store, native, &slot, true, Some(&mut *sink))?;
         }
     }
     let accounts: Vec<Account> = store.state.accounts.clone();
     let mut wanted = Map::new();
     for a in &accounts {
-        crate::profile::prepare(store, native, a)?;
+        crate::profile::prepare(store, native, a, sink)?;
         wanted.insert(provider_id(a), entry(a, &store.profile_dir(a.id)));
     }
 
@@ -169,6 +170,34 @@ fn write_config(store: &mut Store, path: &std::path::Path, cfg: &Value) -> Resul
     write_json(path, cfg, false)
 }
 
+/// `agentctl paseo sync`: (re)create one provider per saved account and turn automatic sync back
+/// on.
+pub fn sync_cmd(sink: &mut dyn Sink) -> Result<()> {
+    let mut store = Store::open()?;
+    if !detected() {
+        bail!(
+            "Paseo not found ({} does not exist; set PASEO_HOME if it lives elsewhere)",
+            home()?.join("config.json").display()
+        );
+    }
+    store.state.paseo_auto = None;
+    let r = sync(&mut store, &Homes::native()?, sink)?;
+    store.save()?;
+    sink.info(describe(&r));
+    Ok(())
+}
+
+/// `agentctl paseo off`: remove agentctl's providers and stop syncing automatically.
+pub fn off_cmd(sink: &mut dyn Sink) -> Result<()> {
+    let mut store = Store::open()?;
+    let n = off(&mut store)?;
+    store.save()?;
+    sink.info(format!(
+        "Removed {n} agentctl provider(s) from Paseo; automatic sync is off."
+    ));
+    Ok(())
+}
+
 /// Remove every entry agentctl created and stop syncing automatically.
 pub fn off(store: &mut Store) -> Result<usize> {
     store.state.paseo_auto = Some(false);
@@ -222,16 +251,16 @@ pub fn describe(r: &Report) -> String {
 }
 
 /// Keep Paseo in step after an account change, when Paseo is installed. Never fails the caller.
-pub fn auto(store: &mut Store, native: &Homes) {
+pub fn auto(store: &mut Store, native: &Homes, sink: &mut dyn Sink) {
     if !auto_enabled(store) {
         return;
     }
-    match sync(store, native) {
-        Ok(r) if r.added + r.updated + r.removed > 0 => println!("{}", describe(&r)),
+    match sync(store, native, sink) {
+        Ok(r) if r.added + r.updated + r.removed > 0 => sink.info(describe(&r)),
         Ok(_) => {}
-        Err(e) => eprintln!(
+        Err(e) => sink.warn(format!(
             "warning: could not update Paseo providers: {e:#} (run `agentctl paseo sync`)"
-        ),
+        )),
     }
 }
 
@@ -302,29 +331,97 @@ fn reload() -> Reload {
     }
 }
 
+/// What `agentctl paseo status` reports.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PaseoInfo {
+    pub config: PathBuf,
+    /// Paseo's config.json exists.
+    pub detected: bool,
+    /// Automatic sync after login/save/rename/remove (off after `agentctl paseo off`).
+    pub auto: bool,
+    /// `AGENTCTL_PASEO=0` keeps agentctl away from Paseo whatever `auto` says.
+    #[cfg_attr(not(feature = "tui"), allow(dead_code))]
+    pub env_off: bool,
+    /// Provider ids agentctl manages and their label in Paseo's config (`None`: missing there).
+    pub providers: Vec<(String, Option<String>)>,
+    /// Paseo's config could not be read.
+    pub error: Option<String>,
+}
+
+pub fn info(store: &Store) -> Result<PaseoInfo> {
+    Ok(info_at(store, config_path()?))
+}
+
+fn info_at(store: &Store, config: PathBuf) -> PaseoInfo {
+    let mut info = PaseoInfo {
+        detected: config.is_file(),
+        auto: store.state.paseo_auto != Some(false),
+        env_off: crate::paths::env_os("AGENTCTL_PASEO").is_some_and(|v| v == "0"),
+        providers: vec![],
+        error: None,
+        config,
+    };
+    if !info.detected {
+        return info;
+    }
+    let cfg = match read_json(&info.config) {
+        Ok(Some(v)) if v.is_object() => v,
+        Ok(Some(_)) => {
+            info.error = Some(format!("{} is not a JSON object", info.config.display()));
+            return info;
+        }
+        Ok(None) => {
+            info.error = Some(format!(
+                "Paseo config not found at {}",
+                info.config.display()
+            ));
+            return info;
+        }
+        Err(e) => {
+            info.error = Some(format!("{e:#}"));
+            return info;
+        }
+    };
+    let providers = cfg.pointer("/agents/providers").and_then(Value::as_object);
+    info.providers = store
+        .state
+        .paseo_managed
+        .iter()
+        .map(|id| {
+            let label = providers
+                .and_then(|p| p.get(id))
+                .and_then(|e| e.get("label"))
+                .and_then(Value::as_str)
+                .map(String::from);
+            (id.clone(), label)
+        })
+        .collect();
+    info
+}
+
 pub fn status(store: &Store) -> Result<()> {
-    let path = config_path()?;
-    if !detected() {
+    let info = info(store)?;
+    let path = &info.config;
+    if !info.detected {
         println!("Paseo not detected ({} not found).", path.display());
         return Ok(());
     }
-    let auto = if store.state.paseo_auto == Some(false) {
-        "off (run `agentctl paseo sync` to turn it back on)"
-    } else {
+    let auto = if info.auto {
         "on"
+    } else {
+        "off (run `agentctl paseo sync` to turn it back on)"
     };
     println!("Paseo config: {}", path.display());
     println!("Automatic sync after login/save/rename/remove: {auto}");
-    let (_, cfg) = load_config()?;
-    let providers = cfg.pointer("/agents/providers").and_then(Value::as_object);
-    if store.state.paseo_managed.is_empty() {
+    if let Some(e) = info.error {
+        bail!("{e}");
+    }
+    if info.providers.is_empty() {
         println!("No agentctl providers in Paseo yet (run `agentctl paseo sync`).");
     }
-    for id in &store.state.paseo_managed {
-        let label = providers
-            .and_then(|p| p.get(id))
-            .and_then(|e| e.get("label"))
-            .and_then(Value::as_str)
+    for (id, label) in &info.providers {
+        let label = label
+            .as_deref()
             .unwrap_or("(missing — run `agentctl paseo sync`)");
         println!("  {id:<22} {label}");
     }
@@ -360,6 +457,50 @@ mod tests {
         assert_eq!(e["env"]["PI_CODING_AGENT_DIR"], "/s/profiles/5");
         let re = regex_like(&provider_id(&a));
         assert!(re);
+    }
+
+    #[test]
+    fn info_reports_detection_auto_and_providers() {
+        let d = tempfile::tempdir().unwrap();
+        let mut store = Store::open_at(d.path().join("store")).unwrap();
+        let cfg = d.path().join("paseo/config.json");
+
+        let i = info_at(&store, cfg.clone());
+        assert!(!i.detected && i.auto && i.providers.is_empty() && i.error.is_none());
+
+        std::fs::create_dir_all(cfg.parent().unwrap()).unwrap();
+        std::fs::write(
+            &cfg,
+            json!({"agents": {"providers": {
+                "agentctl-codex-1": {"label": "Codex · work"},
+                "claude": {"label": "not ours"},
+            }}})
+            .to_string(),
+        )
+        .unwrap();
+        store.state.paseo_managed = vec!["agentctl-codex-1".into(), "agentctl-pi-2".into()];
+        store.state.paseo_auto = Some(false);
+        let i = info_at(&store, cfg.clone());
+        assert!(i.detected && !i.auto);
+        assert_eq!(
+            i.providers,
+            [
+                (
+                    "agentctl-codex-1".to_string(),
+                    Some("Codex · work".to_string())
+                ),
+                ("agentctl-pi-2".to_string(), None),
+            ],
+            "only agentctl's entries, missing ones flagged"
+        );
+
+        std::fs::write(&cfg, "[1]").unwrap();
+        let i = info_at(&store, cfg.clone());
+        assert_eq!(
+            i.error,
+            Some(format!("{} is not a JSON object", cfg.display()))
+        );
+        assert!(i.providers.is_empty());
     }
 
     /// Paseo requires provider ids matching ^[a-z][a-z0-9-]*$.

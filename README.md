@@ -72,6 +72,67 @@ agentctl status                    # active login of every tool
 
 Already logged in? `agentctl <tool> save <name>` saves the current login as-is.
 
+## Terminal UI
+
+`agentctl tui` opens a full-screen view of every tool, provider, saved account and live login.
+It can do everything the commands below do: each key runs the same code as its command, and the
+message area shows that command line along with its output.
+
+```text
+ agentctl v0.1.4  ·  store ~/.config/agentctl  ·  online  ·  Paseo sync on
+ 1 All   2 claude   3 codex   4 pi
+┌ Accounts ──────────────────────────────────────────────────┐┌ Details ───────────────────────────┐
+│claude           ●  work       me@company.com  Max 20x  #1  ││work  #1                            │
+│                    personal   me@gmail.com    Pro      #2  ││                                    │
+│codex            ●  main       me@gmail.com    Plus     #3  ││tool      claude                    │
+│pi/anthropic     ●  claude-b   me@gmail.com    Pro      #4  ││state     active login              │
+│pi/openai-codex  ○  not saved  me@company.com  Pro          ││email     me@company.com            │
+│                                                            ││plan      Max 20x                   │
+│                                                            ││org       Company                   │
+│                                                            ││profile                             │
+│                                                            ││~/.config/agentctl/profiles/1       │
+│                                                            ││                                    │
+│                                                            ││                                    │
+└────────────────────────────────────────────────────────────┘└────────────────────────────────────┘
+┌ Messages ────────────────────────────────────────────────────────────────────────────────────────┐
+│› agentctl claude switch work                                                                     │
+│Switched claude to 'work' (id 1, me@company.com, Max 20x)                                         │
+│Restart running claude sessions to pick up the new login.                                         │
+│                                                                                                  │
+└──────────────────────────────────────────────────────────────────────────────────────────────────┘
+ ⏎ switch  x run  e rename  d remove  n new login  p Paseo  u update  ? help  q quit
+```
+
+| Key | Does | Same as |
+|---|---|---|
+| `⏎` | Make the selected account the active login | `agentctl <tool> switch <account>` |
+| `x` | Run the tool once as the selected account (asks for extra arguments) | `agentctl <tool> exec <account> [-- args]` |
+| `e` | Rename the selected account | `agentctl <tool> rename <account> <new-name>` |
+| `d` | Remove the selected account (asks first) | `agentctl <tool> remove <account> --yes` |
+| `a` | Save the selected live login under a name | `agentctl <tool> save <name> [-p <provider>] [--force]` |
+| `n` | Sign in to a new account (tool, name, provider, headless, switch, replace, extra args) | `agentctl <tool> login <name> …` |
+| `p` | Paseo panel: `s` sync, `o` off | `agentctl paseo status \| sync \| off` |
+| `u` | Update panel: `i` install (or reinstall) | `agentctl update [--check] [--force]` |
+| `r` | Reload accounts and logins | `agentctl list` / `agentctl status` |
+| `Tab`, `1`–`4` | Show all tools or one | `agentctl <tool> list` |
+| `f` | Cycle the pi provider filter | `agentctl pi list -p <provider>` |
+| `↑↓` `jk` `g` `G` | Move | |
+| `[` `]` | Scroll the message area | |
+| `?` | All keys | |
+| `q` / `Esc` | Quit | |
+
+- **Questions are asked before anything runs.** Removing an account, replacing a saved name, or
+  touching a `?` (unverified) login opens a `y`/`n` prompt in the TUI. The operation then runs
+  with your answer, so nothing waits on a hidden terminal prompt.
+- **`x` and `n` hand over the terminal.** `claude`/`codex`/`pi` and their sign-in flows run in
+  your terminal as usual. When they exit, agentctl prints the result and comes back on Enter.
+- **The TUI never holds the store.** Each action opens it briefly, so `agentctl` commands in
+  other terminals keep working; press `r` to see their changes.
+- `NO_COLOR` turns colours off. Below 90 columns the details pane is hidden, and below 50×12
+  agentctl asks for a bigger window.
+- The TUI is behind the `tui` cargo feature, which is on by default. Build with
+  `--no-default-features` for a smaller binary without it.
+
 ## Commands
 
 `<tool>` is `claude`, `codex` or `pi`. `<account>` is the account's id or its name.
@@ -90,6 +151,7 @@ Already logged in? `agentctl <tool> save <name>` saves the current login as-is.
 | `--json` on `list` / `status` | Machine-readable output for scripts and status bars. |
 | `agentctl paseo sync\|status\|off` | Show saved accounts as providers in Paseo (see below). |
 | `agentctl update [--check]` | Update agentctl itself. |
+| `agentctl tui` | Do all of the above in a full-screen terminal UI (see above). |
 
 ### pi
 
@@ -222,6 +284,29 @@ cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test
 The tests use fake tokens and fixture homes (through the env overrides above) and never touch
 real logins. On macOS, `AGENTCTL_TEST_KEYCHAIN=1` also runs the real Keychain round-trip
 tests; CI does this with a throwaway keychain.
+
+To try the TUI without touching your real logins, run:
+
+```sh
+scripts/tui-sandbox.sh [DIR]          # build, set up a sandbox (default: a new temp dir), open the TUI
+scripts/tui-sandbox.sh --setup-only DIR
+source DIR/env.sh && agentctl list    # CLI against the same sandbox, e.g. from another terminal
+```
+
+The sandbox points every home (`HOME`, the store, Claude/Codex/pi, Paseo) into `DIR`, sets
+`AGENTCTL_OFFLINE=1`, and seeds one unsaved login per tool. It also installs fake `claude`,
+`codex`, `pi` and `paseo` executables:
+- Their sign-in asks "sign in as:" and writes a fake login for that name.
+- A session prints which home and credential it got.
+- `paseo daemon reload` is logged to `DIR/paseo/calls.log`.
+
+TUI code lives in `src/tui/`:
+- `app.rs` is the state machine.
+- `view.rs` renders it.
+- `backend.rs` is the only path to the core, which is the same as the CLI's.
+
+All three are unit-tested without a terminal. A parity test in `src/main.rs` fails when a CLI
+command or option has no TUI equivalent.
 
 To release, bump `version` in `Cargo.toml`, then tag `vX.Y.Z` and push the tag. The
 `Release` workflow then:

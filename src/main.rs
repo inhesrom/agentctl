@@ -11,6 +11,9 @@ mod profile;
 mod render;
 mod store;
 mod tools;
+#[cfg(feature = "tui")]
+mod tui;
+mod ui;
 mod update;
 
 use anyhow::Result;
@@ -61,6 +64,9 @@ enum Cmd {
         #[command(subcommand)]
         cmd: PaseoCmd,
     },
+    /// Open the full-screen terminal UI
+    #[cfg(feature = "tui")]
+    Tui,
     /// Update agentctl to the latest GitHub release
     Update {
         /// Only report whether an update is available
@@ -196,50 +202,34 @@ fn run_tool(tool: Tool, cmd: ToolCmd) -> Result<i32> {
                     switch,
                     args,
                 },
+                &mut ui::Cli,
             );
         }
         ToolCmd::Save {
             name,
             provider,
             force,
-        } => ops::save(tool, &name, provider, force)?,
+        } => ops::save(tool, &name, provider, force, &mut ui::Cli)?,
         ToolCmd::List { provider, json } => ops::list(Some(tool), provider, json)?,
-        ToolCmd::Switch { target, provider } => ops::switch(tool, &target, provider)?,
+        ToolCmd::Switch { target, provider } => ops::switch(tool, &target, provider, &mut ui::Cli)?,
         ToolCmd::Status { json } => ops::status(Some(tool), json)?,
-        ToolCmd::Remove { target, yes } => ops::remove(tool, &target, yes)?,
-        ToolCmd::Rename { from, to } => ops::rename(tool, &from, &to)?,
+        ToolCmd::Remove { target, yes } => ops::remove(tool, &target, yes, &mut ui::Cli)?,
+        ToolCmd::Rename { from, to } => ops::rename(tool, &from, &to, &mut ui::Cli)?,
         ToolCmd::Exec {
             target,
             provider,
             args,
-        } => return exec::exec(tool, &target, provider, args),
+        } => return exec::exec(tool, &target, provider, args, &mut ui::Cli),
     }
     Ok(0)
 }
 
 fn run_paseo(cmd: PaseoCmd) -> Result<()> {
-    let mut store = store::Store::open()?;
     match cmd {
-        PaseoCmd::Sync => {
-            if !paseo::detected() {
-                anyhow::bail!(
-                    "Paseo not found ({} does not exist; set PASEO_HOME if it lives elsewhere)",
-                    paseo::home()?.join("config.json").display()
-                );
-            }
-            store.state.paseo_auto = None;
-            let r = paseo::sync(&mut store, &tools::Homes::native()?)?;
-            store.save()?;
-            println!("{}", paseo::describe(&r));
-        }
-        PaseoCmd::Status => paseo::status(&store)?,
-        PaseoCmd::Off => {
-            let n = paseo::off(&mut store)?;
-            store.save()?;
-            println!("Removed {n} agentctl provider(s) from Paseo; automatic sync is off.");
-        }
+        PaseoCmd::Sync => paseo::sync_cmd(&mut ui::Cli),
+        PaseoCmd::Status => paseo::status(&store::Store::open()?),
+        PaseoCmd::Off => paseo::off_cmd(&mut ui::Cli),
     }
-    Ok(())
 }
 
 fn probe(
@@ -306,7 +296,9 @@ fn main() {
         Cmd::Status { json } => ops::status(None, json).map(|_| 0),
         Cmd::List { json } => ops::list(None, None, json).map(|_| 0),
         Cmd::Paseo { cmd } => run_paseo(cmd).map(|_| 0),
-        Cmd::Update { check, force } => update::update(check, force).map(|_| 0),
+        #[cfg(feature = "tui")]
+        Cmd::Tui => tui::run(),
+        Cmd::Update { check, force } => update::update(check, force, &mut ui::Cli).map(|_| 0),
         Cmd::Probe {
             tool,
             provider,
@@ -320,6 +312,153 @@ fn main() {
         Err(e) => {
             eprintln!("agentctl: error: {e:#}");
             std::process::exit(1);
+        }
+    }
+}
+
+/// Every command and option of the CLI has a way to do it in the TUI. A new subcommand or flag
+/// fails this test until the TUI covers it (or it is listed here as deliberately left out).
+#[cfg(all(test, feature = "tui"))]
+mod tui_parity {
+    use super::Cli;
+    use crate::tui::app::BINDINGS;
+    use clap::CommandFactory;
+
+    /// Commands the TUI does not need to offer, and why.
+    const NOT_IN_TUI: &[(&str, &str)] = &[("tui", "it is the TUI")];
+
+    /// How the TUI covers each option of each command (`<tool>` = claude, codex and pi).
+    const OPTIONS: &[(&str, &str, &str)] = &[
+        ("status", "json", "machine output for scripts; out of scope"),
+        ("list", "json", "machine output for scripts; out of scope"),
+        ("update", "check", "u checks first and only installs on i"),
+        (
+            "update",
+            "force",
+            "u then i on an up-to-date release reinstalls",
+        ),
+        ("<tool> login", "name", "n: Name field"),
+        ("<tool> login", "provider", "n: Provider field"),
+        ("<tool> login", "headless", "n: no-browser toggle"),
+        ("<tool> login", "switch", "n: make-active toggle"),
+        ("<tool> login", "force", "n: Replace toggle"),
+        ("<tool> login", "args", "n: Extra args field"),
+        ("<tool> save", "name", "a: name prompt"),
+        (
+            "<tool> save",
+            "provider",
+            "a: the selected row's pi provider",
+        ),
+        (
+            "<tool> save",
+            "force",
+            "a: confirm replacing an existing name",
+        ),
+        ("<tool> list", "provider", "f: pi provider filter"),
+        (
+            "<tool> list",
+            "json",
+            "machine output for scripts; out of scope",
+        ),
+        ("<tool> switch", "target", "⏎ on the selected account"),
+        (
+            "<tool> switch",
+            "provider",
+            "the selected account's provider",
+        ),
+        (
+            "<tool> status",
+            "json",
+            "machine output for scripts; out of scope",
+        ),
+        ("<tool> remove", "target", "d on the selected account"),
+        ("<tool> remove", "yes", "d asks in the TUI first"),
+        ("<tool> rename", "from", "e on the selected account"),
+        ("<tool> rename", "to", "e: name prompt"),
+        ("<tool> exec", "target", "x on the selected account"),
+        ("<tool> exec", "provider", "the selected account's provider"),
+        ("<tool> exec", "args", "x: arguments prompt"),
+    ];
+
+    /// Visible leaf commands as `path` + option ids; claude/codex/pi folded into `<tool>`.
+    fn leaves(cmd: &clap::Command, prefix: &str, out: &mut Vec<(String, Vec<String>)>) {
+        for sub in cmd.get_subcommands().filter(|s| !s.is_hide_set()) {
+            let name = match sub.get_name() {
+                "claude" | "codex" | "pi" => "<tool>",
+                "help" => continue,
+                n => n,
+            };
+            let path = if prefix.is_empty() {
+                name.to_string()
+            } else {
+                format!("{prefix} {name}")
+            };
+            if sub.has_subcommands() {
+                leaves(sub, &path, out);
+            } else if !out.iter().any(|(p, _)| *p == path) {
+                let args = sub
+                    .get_arguments()
+                    .filter(|a| !a.is_hide_set())
+                    .map(|a| a.get_id().to_string())
+                    .filter(|id| id != "help" && id != "version")
+                    .collect();
+                out.push((path, args));
+            }
+        }
+    }
+
+    fn cli() -> Vec<(String, Vec<String>)> {
+        let mut out = vec![];
+        leaves(&Cli::command(), "", &mut out);
+        out
+    }
+
+    #[test]
+    fn every_command_has_a_tui_key() {
+        let commands = cli();
+        assert!(commands.len() >= 14, "{commands:?}");
+        for (path, _) in &commands {
+            if NOT_IN_TUI.iter().any(|(p, _)| p == path) {
+                continue;
+            }
+            assert!(
+                BINDINGS.iter().any(|b| b.covers.contains(&path.as_str())),
+                "`agentctl {path}` has no key in the TUI (tui::app::BINDINGS)"
+            );
+        }
+        // and the keymap only claims commands that exist
+        for b in BINDINGS {
+            for c in b.covers {
+                assert!(
+                    commands.iter().any(|(p, _)| p == c),
+                    "key {} covers unknown command {c}",
+                    b.keys
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn every_option_is_covered_or_excused() {
+        let commands = cli();
+        for (path, args) in &commands {
+            if NOT_IN_TUI.iter().any(|(p, _)| p == path) {
+                continue;
+            }
+            for a in args {
+                assert!(
+                    OPTIONS.iter().any(|(p, id, _)| p == path && id == a),
+                    "`agentctl {path}` option `{a}` is not covered by the TUI (add it to OPTIONS)"
+                );
+            }
+        }
+        for (p, id, _) in OPTIONS {
+            assert!(
+                commands
+                    .iter()
+                    .any(|(path, args)| path == p && args.iter().any(|a| a == id)),
+                "OPTIONS lists `{p}` `{id}`, which the CLI does not have"
+            );
         }
     }
 }
