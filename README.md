@@ -79,7 +79,7 @@ It can do everything the commands below do: each key runs the same code as its c
 message area shows that command line along with its output.
 
 ```text
- agentctl v0.1.4  ·  store ~/.config/agentctl  ·  online  ·  Paseo sync on
+ agentctl v0.2.0  ·  store ~/.config/agentctl  ·  online  ·  Paseo sync on
  1 All   2 claude   3 codex   4 pi
 ┌ Accounts ──────────────────────────────────────────────────┐┌ Details ───────────────────────────┐
 │claude           ●  work       me@company.com  Max 20x  #1  ││work  #1                            │
